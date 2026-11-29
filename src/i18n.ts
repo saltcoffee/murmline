@@ -19,6 +19,8 @@ const en = {
   searchPlaceholder: 'Search thoughts or #tags…', clearSearch: 'Clear search',
   searching: 'Searching…', noResults: 'No matching thoughts.',
   searchPartial: (n: number) => n + (n === 1 ? ' record could not be read.' : ' records could not be read.'),
+  tagSuggestions: 'Tag suggestions',
+  linkMissing: 'Linked note not found.',
 };
 export type Messages = typeof en;
 const zh: Messages = {
@@ -42,6 +44,8 @@ const zh: Messages = {
   searchPlaceholder: '搜索想法或 #标签…', clearSearch: '清除搜索',
   searching: '正在搜索…', noResults: '没有找到匹配的想法',
   searchPartial: n => '有 ' + n + ' 条记录读取失败',
+  tagSuggestions: '标签建议',
+  linkMissing: '未找到对应笔记。',
 };
 export function language(code: string) {
   return /^zh(?:[-_]|$)/i.test(code)

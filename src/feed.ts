@@ -71,6 +71,10 @@ export class Feed {
   constructor(private store: Store) {}
 
   get rows(): Map<string, Row> { return this.searchMode ? this.hits! : this.timeline; }
+  get cachedRows(): Iterable<Row> {
+    if (!this.hits) return this.timeline.values();
+    return [...this.timeline.values(), ...this.hits.values()];
+  }
   get searching() { return this.searchMode; }
   get searchErrorCount() { return this.searchMode ? this.failed.size : 0; }
   get session() { return this.token; }

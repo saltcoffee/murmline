@@ -11,14 +11,42 @@ export class TestElement {
   attributes = new Map<string, string>();
   dataset: Record<string, string> = {};
   textContent = '';
-  value = '';
   scrollTop = 0;
-  onclick?: (event: {detail: number}) => void;
-  classList = { add: (_name: string) => {}, remove: (_name: string) => {} };
+  onclick?: (event: { detail: number; defaultPrevented?: boolean; preventDefault: () => void }) => void;
+  onmousedown?: (event: { preventDefault: () => void }) => void;
+  private classes = new Set<string>();
+  classList = {
+    add: (name: string) => { this.classes.add(name); },
+    remove: (name: string) => { this.classes.delete(name); },
+    toggle: (name: string, force?: boolean) => {
+      const next = force ?? !this.classes.has(name);
+      if (next) this.classes.add(name);
+      else this.classes.delete(name);
+      return next;
+    },
+    contains: (name: string) => this.classes.has(name),
+  };
+  private textValue = '';
+  private caretStart: number | null = null;
+  private caretEnd: number | null = null;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
   private invisible = false;
   private inactive = false;
 
-  constructor(readonly ownerDocument: TestDocument, readonly cls = '') {}
+  constructor(readonly ownerDocument: TestDocument, readonly cls = '') {
+    for (const part of cls.split(/\s+/).filter(Boolean)) this.classes.add(part);
+  }
+  get value() { return this.textValue; }
+  set value(v: string) {
+    this.textValue = v;
+    this.caretStart = v.length;
+    this.caretEnd = v.length;
+  }
+  get selectionStart() { return this.caretStart ?? this.textValue.length; }
+  set selectionStart(n: number | null) { this.caretStart = n; }
+  get selectionEnd() { return this.caretEnd ?? this.textValue.length; }
+  set selectionEnd(n: number | null) { this.caretEnd = n; }
+  setSelectionRange(start: number, end: number) { this.caretStart = start; this.caretEnd = end; }
   get hidden() { return this.invisible; }
   set hidden(value: boolean) {
     this.invisible = value;
@@ -32,7 +60,32 @@ export class TestElement {
   focus() { if (!this.hidden && !this.disabled) this.ownerDocument.activeElement = this; }
   select() { this.focus(); }
   scrollIntoView() {}
-  click(detail = 0) { if (!this.hidden && !this.disabled) this.onclick?.({ detail }); }
+  click(detail = 0) {
+    if (this.hidden || this.disabled) return false;
+    const event = { detail, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    this.onclick?.(event);
+    return !event.defaultPrevented;
+  }
+  addEventListener(type: string, handler: (event: unknown) => void) {
+    let set = this.listeners.get(type);
+    if (!set) { set = new Set(); this.listeners.set(type, set); }
+    set.add(handler);
+  }
+  removeEventListener(type: string, handler: (event: unknown) => void) {
+    this.listeners.get(type)?.delete(handler);
+  }
+  dispatch(type: string, event: Record<string, unknown> = {}) {
+    const payload = {
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      target: this,
+      ...event,
+    };
+    for (const fn of this.listeners.get(type) ?? []) fn(payload);
+    return payload;
+  }
   createEl(_tag: string, options: Options = {}) {
     const child = new TestElement(this.ownerDocument, options.cls);
     child.textContent = options.text ?? '';
@@ -47,6 +100,7 @@ export class TestElement {
   empty() { this.children = []; this.textContent = ''; }
   setText(value: string) { this.textContent = value; }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+  removeAttribute(key: string) { this.attributes.delete(key); }
   getBoundingClientRect() { return { top: 0, bottom: 20 }; }
   get firstElementChild(): TestElement | null { return this.children[0] ?? null; }
   get nextElementSibling(): TestElement | null {

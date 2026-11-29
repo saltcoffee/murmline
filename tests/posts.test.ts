@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { language } from '../src/i18n';
 import {
-  dayKey, dayLabel, draft, isPostId, localTime, matchesQuery, parseHeader, parseQuery, pathId,
-  postPath, serialize, slugify, tokenizeBody,
+  dayKey, dayLabel, draft, findTagTrigger, isPostId, localTime, matchesQuery, parseHeader, parseQuery, pathId,
+  postPath, rankTags, replaceTagTrigger, serialize, slugify, splitLinkpath, tokenizeBody,
 } from '../src/post';
 
 describe('140 visible characters', () => {
@@ -152,4 +152,72 @@ it('uses just the relative day in quote previews and keeps absolute dates for ol
   }
   expect(preview(new Date(2025, 10, 17))).toContain('2025');
   expect(dayLabel(new Date(2025, 11, 31), new Date(2026, 0, 1), language('en'), 'compact')).toBe('Yesterday');
+});
+
+describe('links, wikilinks, and tag suggestions', () => {
+  it('tokenizes http/https URLs with punctuation and bracket balancing (A30)', () => {
+    const source = '看文章 https://example.com/a，以及 (https://en.wikipedia.org/wiki/Rust_(programming_language)). 和 [http://example.com/x[1]]；忽略 javascript:alert(1) file:///a data:text/plain,hi https://';
+    const tokens = tokenizeBody(source);
+    expect(tokens.map(token => token.value).join('')).toBe(source);
+    expect(tokens.filter(token => token.type === 'url').map(token => token.value)).toEqual([
+      'https://example.com/a',
+      'https://en.wikipedia.org/wiki/Rust_(programming_language)',
+      'http://example.com/x[1]',
+    ]);
+  });
+
+  it('tokenizes wikilinks and ignores embeds or empty targets (A31)', () => {
+    const source = '参考 [[笔记A]]、[[笔记B#小节|小节摘录]]、[[#本地]]、![[封面.png]]、[[|空目标]]、[[]]、[[a\nb]]';
+    const tokens = tokenizeBody(source);
+    expect(tokens.map(token => token.value).join('')).toBe(source);
+    expect(tokens.filter(token => token.type === 'wikilink')).toEqual([
+      { type: 'wikilink', value: '[[笔记A]]', linkpath: '笔记A', display: '笔记A' },
+      { type: 'wikilink', value: '[[笔记B#小节|小节摘录]]', linkpath: '笔记B#小节', display: '小节摘录' },
+      { type: 'wikilink', value: '[[#本地]]', linkpath: '#本地', display: '#本地' },
+    ]);
+    expect(splitLinkpath('笔记B#小节')).toEqual({ path: '笔记B', subpath: '#小节' });
+    expect(splitLinkpath('#本地')).toEqual({ path: '', subpath: '#本地' });
+    expect(splitLinkpath('笔记A')).toEqual({ path: '笔记A', subpath: '' });
+  });
+
+  it('enforces wikilink > url > tag precedence so link anchors do not leak as tags (A33)', () => {
+    const source = 'https://a.com#top [[笔记#章节]] [[https://b.com#sub]] ![[封面 #内部]] [[| #别名]] #真实标签';
+    const tokens = tokenizeBody(source);
+    expect(tokens.map(token => token.value).join('')).toBe(source);
+    expect(tokens.filter(token => token.type === 'tag').map(token => token.value)).toEqual(['#真实标签']);
+    expect(matchesQuery(source, parseQuery('#top')!)).toBe(false);
+    expect(matchesQuery(source, parseQuery('#章节')!)).toBe(false);
+    expect(matchesQuery(source, parseQuery('#内部')!)).toBe(false);
+    expect(matchesQuery(source, parseQuery('#别名')!)).toBe(false);
+    expect(matchesQuery(source, parseQuery('#真实标签')!)).toBe(true);
+  });
+
+  it('detects and replaces tag triggers only at tag tail and valid boundaries', () => {
+    expect(findTagTrigger('今晚 #读', 5, true)).toEqual({ start: 3, end: 5, prefix: '读' });
+    expect(findTagTrigger('#', 1, true)).toEqual({ start: 0, end: 1, prefix: '' });
+    expect(findTagTrigger('（#读', 3, true)).toEqual({ start: 1, end: 3, prefix: '读' });
+    expect(findTagTrigger('（#读', 3, false)).toBeNull();
+    expect(findTagTrigger('https://a.com#top', 17, true)).toBeNull();
+    expect(findTagTrigger('#读书/摘录', 3, true)).toBeNull();
+    expect(findTagTrigger('#𠮷野', 4, true)).toEqual({ start: 0, end: 4, prefix: '𠮷野' });
+
+    const endTrigger = findTagTrigger('今晚 #读', 5, true)!;
+    expect(replaceTagTrigger('今晚 #读', endTrigger, '#读书')).toEqual({ value: '今晚 #读书 ', caret: 7 });
+
+    const beforeSpace = findTagTrigger('今晚 #读 笔记', 5, true)!;
+    expect(replaceTagTrigger('今晚 #读 笔记', beforeSpace, '#读书')).toEqual({ value: '今晚 #读书 笔记', caret: 6 });
+  });
+
+  it('ranks tag suggestions by prefix priority, count, recency, and limit (A25, A26)', () => {
+    const entries = [
+      { tag: '#日常', count: 1, latestId: '1795000000003_a' },
+      { tag: '#读书/摘录', count: 2, latestId: '1795000000002_b' },
+      { tag: '#读书', count: 5, latestId: '1795000000001_c' },
+      { tag: '#摘录', count: 1, latestId: '1795000000000_d' },
+    ];
+    expect(rankTags(entries, '').map(e => e.tag)).toEqual(['#读书', '#读书/摘录', '#日常', '#摘录']);
+    expect(rankTags(entries, '摘录').map(e => e.tag)).toEqual(['#摘录', '#读书/摘录']);
+    expect(rankTags(entries, '读').map(e => e.tag)).toEqual(['#读书', '#读书/摘录']);
+    expect(rankTags(entries, '不存在')).toEqual([]);
+  });
 });

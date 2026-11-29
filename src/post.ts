@@ -134,13 +134,17 @@ export function serialize(text: string, quoteId?: string) {
   return (quoteId ? '<!-- murmline:v2 quote:' + quoteId + ' -->' : MARKER) + '\n' + text;
 }
 
-// Tag syntax is shared by rendering and filtering. A tag can only start at the
-// string start, after whitespace, or after common CJK/fullwidth punctuation, so
-// URL anchors such as https://a.com#top never become tags.
+// Tag, URL, and wikilink lexing. A single left-to-right pass applies the
+// precedence wikilink > url > tag so `#` inside links never becomes a tag.
 const TAG_CHAR = /[\p{L}\p{N}_/-]/u;
 const TAG_RUN = /^[\p{L}\p{N}_/-]+/u;
 const ALL_DIGITS = /^\p{N}+$/u;
-const TAG_BREAK = new Set('，。！？；：（）【】「」『』、“”‘’《》('.split(''));
+const CJK_BREAK = '，。！？；：（）【】「」『』、“”‘’《》';
+const TAG_BREAK = new Set((CJK_BREAK + '(').split(''));
+const URL_PRE_BREAK = new Set((CJK_BREAK + '([{<"\'').split(''));
+const URL_STOP = new Set((CJK_BREAK + '<>"\'').split(''));
+const URL_TRIM_PUNCT = new Set('.,;:!?'.split(''));
+const URL_BRACKETS: ReadonlyArray<[string, string]> = [['(', ')'], ['[', ']'], ['{', '}']];
 
 export function isValidTagBody(body: string) {
   if (!body) return false;
@@ -149,14 +153,117 @@ export function isValidTagBody(body: string) {
   return !body.startsWith('/') && !body.endsWith('/') && !body.includes('//');
 }
 
-export type Token = { type: 'text' | 'tag'; value: string };
+export type Token =
+  | { type: 'text'; value: string }
+  | { type: 'tag'; value: string }
+  | { type: 'url'; value: string; href: string }
+  | { type: 'wikilink'; value: string; linkpath: string; display: string };
+
+function findWikilinkEnd(text: string, i: number) {
+  let j = i + 2;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === '\n' || ch === '\r' || ch === '[') return -1;
+    if (ch === ']') return text[j + 1] === ']' ? j + 2 : -1;
+    j++;
+  }
+  return -1;
+}
+
+function parseWikilink(text: string, i: number, end: number) {
+  const inner = text.slice(i + 2, end - 2);
+  const pipe = inner.indexOf('|');
+  const rawTarget = pipe < 0 ? inner : inner.slice(0, pipe);
+  const rawAlias = pipe < 0 ? '' : inner.slice(pipe + 1);
+  const linkpath = rawTarget.trim();
+  if (!linkpath) return null;
+  const display = rawAlias.trim() || linkpath;
+  return { end, linkpath, display };
+}
+
+function countChar(text: string, target: string) {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) if (text[i] === target) count++;
+  return count;
+}
+
+function matchUrl(text: string, i: number) {
+  if (text[i] !== 'h' && text[i] !== 'H') return null;
+  if (i > 0) {
+    const prev = text[i - 1]!;
+    if (!(/\s/u.test(prev) || URL_PRE_BREAK.has(prev))) return null;
+  }
+  const head = text.slice(i, i + 8).toLowerCase();
+  const protoLen = head.startsWith('https://') ? 8 : head.startsWith('http://') ? 7 : 0;
+  if (!protoLen) return null;
+  let end = i + protoLen;
+  while (end < text.length) {
+    const ch = text[end]!;
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f || /\s/u.test(ch) || URL_STOP.has(ch)) break;
+    end++;
+  }
+  let candidate = text.slice(i, end);
+  while (candidate.length > protoLen) {
+    const lastChar = candidate[candidate.length - 1]!;
+    if (URL_TRIM_PUNCT.has(lastChar)) {
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    const pair = URL_BRACKETS.find(([, close]) => close === lastChar);
+    if (pair && countChar(candidate, pair[1]) > countChar(candidate, pair[0])) {
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  if (candidate.length <= protoLen) return null;
+  try {
+    const url = new URL(candidate);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) return null;
+    return { end: i + candidate.length, value: candidate, href: url.href };
+  } catch {
+    return null;
+  }
+}
 
 export function tokenizeBody(text: string): Token[] {
   const tokens: Token[] = [];
   let last = 0;
   let i = 0;
   while (i < text.length) {
-    if (text[i] !== '#') { i++; continue; }
+    const ch = text[i]!;
+    if (ch === '[' && text[i + 1] === '[') {
+      const end = findWikilinkEnd(text, i);
+      if (end > 0) {
+        if (i > 0 && text[i - 1] === '!') { i = end; continue; }
+        const link = parseWikilink(text, i, end);
+        if (link) {
+          if (i > last) tokens.push({ type: 'text', value: text.slice(last, i) });
+          tokens.push({
+            type: 'wikilink', value: text.slice(i, link.end), linkpath: link.linkpath, display: link.display,
+          });
+          last = link.end;
+        }
+        i = end;
+        continue;
+      }
+      i += i > 0 && text[i - 1] === '!' ? 2 : 1;
+      continue;
+    }
+    if (ch === 'h' || ch === 'H') {
+      const url = matchUrl(text, i);
+      if (url) {
+        if (i > last) tokens.push({ type: 'text', value: text.slice(last, i) });
+        tokens.push({ type: 'url', value: url.value, href: url.href });
+        last = url.end;
+        i = url.end;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch !== '#') { i++; continue; }
     const previous = i === 0 ? '' : text[i - 1]!;
     if (!(i === 0 || /\s/u.test(previous) || TAG_BREAK.has(previous))) { i++; continue; }
     // Match the body by code point (via a Unicode regex) so astral CJK
@@ -173,6 +280,73 @@ export function tokenizeBody(text: string): Token[] {
   }
   if (last < text.length) tokens.push({ type: 'text', value: text.slice(last) });
   return tokens;
+}
+
+export function splitLinkpath(linkpath: string) {
+  const hash = linkpath.indexOf('#');
+  if (hash < 0) return { path: linkpath, subpath: '' };
+  return { path: linkpath.slice(0, hash), subpath: linkpath.slice(hash) };
+}
+
+export type TagTrigger = { start: number; end: number; prefix: string };
+export type TagEntry = { tag: string; count: number; latestId: string };
+
+function prevCodePoint(text: string, pos: number) {
+  const code = text.charCodeAt(pos - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && pos >= 2) {
+    const high = text.charCodeAt(pos - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return { char: text.slice(pos - 2, pos), start: pos - 2 };
+  }
+  return { char: text[pos - 1]!, start: pos - 1 };
+}
+
+export function findTagTrigger(text: string, caret: number, allowCjkBreak: boolean): TagTrigger | null {
+  if (caret < 0 || caret > text.length) return null;
+  if (caret < text.length) {
+    const nextCode = text.codePointAt(caret);
+    if (nextCode !== undefined && TAG_CHAR.test(String.fromCodePoint(nextCode))) return null;
+  }
+  let pos = caret;
+  while (pos > 0) {
+    const prev = prevCodePoint(text, pos);
+    if (prev.char === '#') {
+      const before = prev.start === 0 ? '' : prevCodePoint(text, prev.start).char;
+      if (prev.start === 0 || /\s/u.test(before) || (allowCjkBreak && TAG_BREAK.has(before))) {
+        return { start: prev.start, end: caret, prefix: text.slice(pos, caret) };
+      }
+      return null;
+    }
+    if (!TAG_CHAR.test(prev.char)) return null;
+    pos = prev.start;
+  }
+  return null;
+}
+
+export function replaceTagTrigger(text: string, trigger: TagTrigger, tag: string) {
+  const after = text.slice(trigger.end);
+  const pad = !after || !/^\s/u.test(after) ? ' ' : '';
+  const inserted = tag + pad;
+  return {
+    value: text.slice(0, trigger.start) + inserted + after,
+    caret: trigger.start + inserted.length,
+  };
+}
+
+export function rankTags(entries: Iterable<TagEntry>, prefix: string, limit = 8): TagEntry[] {
+  const needle = prefix.toLowerCase();
+  const list: Array<{ entry: TagEntry; body: string; starts: boolean }> = [];
+  for (const entry of entries) {
+    const body = entry.tag.slice(1).toLowerCase();
+    if (needle && !body.includes(needle)) continue;
+    list.push({ entry, body, starts: needle ? body.startsWith(needle) : false });
+  }
+  list.sort((a, b) => {
+    if (needle && a.starts !== b.starts) return a.starts ? -1 : 1;
+    if (a.entry.count !== b.entry.count) return b.entry.count - a.entry.count;
+    if (a.entry.latestId !== b.entry.latestId) return a.entry.latestId > b.entry.latestId ? -1 : 1;
+    return a.body < b.body ? -1 : a.body > b.body ? 1 : 0;
+  });
+  return list.slice(0, limit).map(item => item.entry);
 }
 
 export type ParsedQuery = { tags: string[]; texts: string[] };
