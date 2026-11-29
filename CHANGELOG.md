@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5
+
+### English
+
+- Add `#tag` autocomplete in both the thought composer and search box, ranked by prefix match, usage count, and recency, with keyboard navigation (`ArrowUp`/`ArrowDown`, `Enter`/`Tab`, `Escape`), IME safety, and lazy tag indexing across the `Murmline/` folder.
+- Render clickable `http(s)://` URLs (trimming trailing sentence punctuation and unbalanced outer brackets) and `[[wikilink]]` / `[[wikilink|alias]]` internal links inside timeline entries while preserving text selection and keeping `#` inside links out of tag matching.
+- Validate `[[wikilink]]` targets before opening in a new tab and show a notice when a linked note does not exist instead of creating an empty file.
+
+### 简体中文
+
+- 在想法输入框与搜索框新增 `#标签` 自动补全，按前缀优先、使用频次与最近使用时间排序，支持键盘导航（上下方向键、`Enter`/`Tab`、`Escape`）、输入法组合态兼容及 `Murmline/` 文件夹的惰性标签索引。
+- 正文支持识别可点击的 `http(s)://` 外部链接（自动裁剪句末标点与不平衡外层括号）及 `[[双链]]` / `[[双链|别名]]` 内部链接，保留拖选复制且避免链接内 `#` 误识别为标签。
+- 点击 `[[双链]]` 前先校验目标笔记是否存在，存在时在新标签页打开，不存在时弹出提示而不创建空白文件。
+
 ## 0.2.4
 
 ### English

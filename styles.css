@@ -185,3 +185,90 @@
   from { background: var(--text-selection); }
   to { background: transparent; }
 }
+
+/* 0.2.5 — tag suggest popover, external links and wikilinks */
+.murmline-view .murmline-composer,
+.murmline-view .murmline-search {
+  position: relative;
+}
+.murmline-view .murmline-suggest {
+  position: absolute;
+  inset-inline: 0;
+  top: calc(100% + 4px);
+  z-index: var(--layer-popover);
+  max-height: min(280px, 40vh);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+}
+.murmline-view .murmline-suggest-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  box-shadow: none;
+  font: inherit;
+  font-size: var(--font-small);
+  text-align: start;
+  cursor: pointer;
+}
+.murmline-view .murmline-suggest-item:hover,
+.murmline-view .murmline-suggest-item.is-active {
+  background: var(--background-modifier-hover);
+}
+.murmline-view .murmline-suggest-tag {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-normal);
+}
+.murmline-view .murmline-suggest-count {
+  flex: none;
+  color: var(--text-muted);
+}
+@media (pointer: coarse) {
+  .murmline-view .murmline-suggest-item { min-height: 44px; }
+}
+
+.murmline-view .murmline-link,
+.murmline-view .murmline-wikilink {
+  color: var(--link-color);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: pointer;
+}
+.murmline-view .murmline-link { color: var(--link-external-color); }
+.murmline-view .murmline-link:hover,
+.murmline-view .murmline-link:focus-visible { color: var(--link-external-color-hover); }
+.murmline-view .murmline-wikilink {
+  display: inline;
+  height: auto;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font: inherit;
+  line-height: inherit;
+  text-align: start;
+}
+.murmline-view .murmline-wikilink:hover,
+.murmline-view .murmline-wikilink:focus-visible {
+  color: var(--link-color-hover);
+  background: var(--background-modifier-hover);
+}

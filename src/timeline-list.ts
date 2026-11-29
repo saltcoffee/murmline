@@ -9,6 +9,7 @@ type Handlers = {
   quote: (id: string) => void;
   retryQuote: (id: string) => void;
   tag: (tag: string) => void;
+  wikilink: (linkpath: string, sourceId: string) => void;
 };
 
 type Item = {
@@ -90,7 +91,7 @@ export class TimelineList {
       item.row = row;
       const { t } = this.lang;
       if ('text' in row) {
-        this.fillBody(item.body, row.text);
+        this.fillBody(item.body, id, row.text);
         item.action.empty();
         setIcon(item.action, 'ellipsis');
         item.action.title = t.more;
@@ -119,7 +120,7 @@ export class TimelineList {
       || (!!selection.focusNode && el.contains(selection.focusNode));
   }
 
-  private fillBody(body: HTMLElement, text: string) {
+  private fillBody(body: HTMLElement, id: string, text: string) {
     body.empty();
     for (const token of tokenizeBody(text)) {
       if (token.type === 'tag') {
@@ -127,7 +128,27 @@ export class TimelineList {
         tag.onclick = event => {
           if (event.detail === 0 || !this.hasSelection(tag)) this.handlers.tag(token.value);
         };
-      } else body.createSpan({ text: token.value });
+      } else if (token.type === 'url') {
+        const link = body.createEl('a', {
+          cls: 'murmline-link',
+          text: token.value,
+          attr: { href: token.href, target: '_blank', rel: 'noopener noreferrer' },
+        });
+        link.onclick = event => {
+          if (event.detail !== 0 && this.hasSelection(link)) event.preventDefault();
+        };
+      } else if (token.type === 'wikilink') {
+        const link = body.createEl('button', {
+          cls: 'murmline-wikilink',
+          text: token.display,
+          attr: { type: 'button', title: token.linkpath },
+        });
+        link.onclick = event => {
+          if (event.detail === 0 || !this.hasSelection(link)) this.handlers.wikilink(token.linkpath, id);
+        };
+      } else {
+        body.createSpan({ text: token.value });
+      }
     }
   }
 

@@ -30,7 +30,7 @@ Scroll back through your timeline and choose **Load earlier thoughts** for the n
 
 To respond to an earlier thought, open its **More (⋯)** menu and choose **Quote**. Write a new thought; the original stays the same and your reply shows a single-level quote card beneath it. The same menu can copy the plain text, copy a note link that follows your Obsidian link format, or open the source file in a new tab.
 
-Type in the search box to filter the whole `Murmline/` folder by keyword, or click a `#tag` in any thought to filter by it. Tags such as `#reading/notes` are clickable, and searching `#reading` also finds `#reading/notes`. Results keep the timeline layout and load 50 at a time.
+Type in the search box to filter the whole `Murmline/` folder by keyword, or click a `#tag` in any thought to filter by it. Typing `#` in either the composer or search box suggests existing tags from your `Murmline/` folder. Tags such as `#reading/notes` are clickable, and searching `#reading` also finds `#reading/notes`. Results keep the timeline layout and load 50 at a time. `http(s)://` links and `[[note links]]` in thoughts are also clickable without affecting text selection.
 
 ## Your data and language
 

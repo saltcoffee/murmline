@@ -5,6 +5,7 @@ import { language } from '../src/i18n';
 import { PostError, type PostStore } from '../src/post-store';
 import { postPath, ROOT, type Post } from '../src/post';
 import { TimelineView } from '../src/timeline-view';
+import { Notice, Scope, TFile as MockTFile } from './obsidian';
 import { TestElement } from './ui-fixture';
 
 function deferred<T>() {
@@ -508,4 +509,258 @@ it('refreshes quote card timestamps when the clock changes, toggles tags case-in
   expect(cleared).toEqual([11]);
   await view.onClose();
   expect(cleared).toEqual([11, 12]);
+});
+
+it('completes tags across composer and search with keyboard, IME, and cache invalidation (A25-A29)', async () => {
+  const keys = Array.from({ length: 55 }, (_, i) => key(start + i));
+  const files = new Map(keys.map(id => [id, new MockTFile(postPath(id))]));
+  const posts = new Map<string, { text: string }>();
+  for (let i = 0; i < 5; i++) posts.set(keys[54 - i]!, { text: '笔记 #读书' });
+  for (let i = 5; i < 7; i++) posts.set(keys[54 - i]!, { text: '摘抄 #读书/摘录' });
+  posts.set(keys[54 - 7]!, { text: '散步 #日常' });
+  // Unloaded valid post (>50) and invalid post (no Murmline marker) both indexed in metadataCache.
+  const oldId = keys[0]!;
+  const invalidId = keys[1]!;
+  posts.set(oldId, { text: '旧笔记 #历史标签' });
+  const store = {
+    list: vi.fn(() => keys),
+    file: (id: string) => files.get(id) ?? null,
+    readPost: vi.fn(async (id: string) => {
+      if (id === invalidId) return null;
+      return posts.get(id) ?? { text: '普通内容' };
+    }),
+    publish: vi.fn(async (post: Post) => {
+      keys.push(post.id);
+      files.set(post.id, new MockTFile(postPath(post.id)));
+      posts.set(post.id, { text: post.text });
+    }),
+  };
+  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang);
+  const app = view.app as unknown as {
+    metadataCache: {
+      listeners: Map<string, Array<(...args: unknown[]) => void>>;
+      getFileCache: (file: TFile) => { tags?: Array<{ tag: string }> } | null;
+    };
+  };
+  app.metadataCache.getFileCache = (file: TFile) => {
+    if (file === files.get(oldId)) return { tags: [{ tag: '#历史标签' }] };
+    if (file === files.get(invalidId)) return { tags: [{ tag: '#ghost' }] };
+    return null;
+  };
+
+  await view.onOpen();
+  const root = view.contentEl as unknown as TestElement;
+  await vi.waitFor(() => expect(root.find(el => el.dataset.id === keys[54])).toBeDefined());
+
+  const composer = root.find(el => el.cls === 'murmline-composer')!;
+  const input = view['input'] as unknown as TestElement;
+  const suggest = composer.find(el => el.cls === 'murmline-suggest')!;
+
+  // Typing '#' opens ranked suggestions; valid unread posts appear after lazy validation, invalid ones (#ghost) never do.
+  input.focus();
+  input.value = '今晚 #';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  await vi.waitFor(() => expect(
+    suggest.children.map(el => el.find(c => c.cls === 'murmline-suggest-tag')?.textContent),
+  ).toEqual(['#读书', '#读书/摘录', '#日常', '#历史标签']));
+  expect(suggest.children.some(el => el.find(c => c.cls === 'murmline-suggest-tag')?.textContent === '#ghost')).toBe(false);
+
+  // ArrowDown + Enter selects second item and pads a trailing space.
+  input.dispatch('keydown', { key: 'ArrowDown' });
+  expect(suggest.children[1]?.classList.contains('is-active')).toBe(true);
+  input.dispatch('keydown', { key: 'Enter' });
+  expect(input.value).toBe('今晚 #读书/摘录 ');
+  expect(suggest.hidden).toBe(true);
+  expect(view['counter'].textContent).toBe('10 / 140');
+
+  // Deleting '#' hides the popover; unmatched prefix also hides it.
+  input.value = '今晚 ';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(true);
+  input.value = '#不存在';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(true);
+
+  // IME composition suppresses Enter/Escape on suggest and refreshes on compositionend.
+  input.value = '#';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  const events = (view as unknown as { domEvents: Array<{ type: string; handler: () => void }> }).domEvents;
+  events.find(e => e.type === 'compositionstart')?.handler();
+  expect(suggest.hidden).toBe(true);
+  input.value = '#夜';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(true);
+  const enterWhileComposing = input.dispatch('keydown', { key: 'Enter' });
+  expect(enterWhileComposing.defaultPrevented).toBe(false);
+
+  // Publish new tag #夜跑 and verify immediate availability in both composer and search.
+  input.value = '去跑步 #夜跑';
+  events.find(e => e.type === 'compositionend')?.handler();
+  await view['publish']();
+  await view['serial'];
+  input.value = '#夜';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  expect(suggest.children[0]?.find(c => c.cls === 'murmline-suggest-tag')?.textContent).toBe('#夜跑');
+
+  // Search box suggest: Esc closes suggest first, second Esc clears search; Enter runs search immediately.
+  const searchBar = root.find(el => el.cls === 'murmline-search')!;
+  const searchInput = view['searchInput'] as unknown as TestElement;
+  const searchSuggest = searchBar.find(el => el.cls === 'murmline-suggest')!;
+  searchInput.focus();
+  searchInput.value = '#夜';
+  searchInput.dispatch('input');
+  expect(searchSuggest.hidden).toBe(false);
+
+  const scope = view.scope as unknown as Scope;
+  const escapeScope = scope.handlers.find(h => h.key === 'Escape')!.callback;
+  escapeScope({ target: searchInput, isComposing: false, stopPropagation() {} });
+  expect(searchSuggest.hidden).toBe(true);
+  expect(searchInput.value).toBe('#夜');
+
+  searchInput.dispatch('input');
+  expect(searchSuggest.hidden).toBe(false);
+  searchInput.dispatch('keydown', { key: 'Enter' });
+  await view['serial'];
+  expect(searchInput.value).toBe('#夜跑 ');
+  expect(view['feed'].searching).toBe(true);
+  expect(view['feed'].rows.size).toBe(1);
+
+  escapeScope({ target: searchInput, isComposing: false, stopPropagation() {} });
+  expect(searchInput.value).toBe('');
+  expect(view['feed'].searching).toBe(false);
+
+  // Modifier keyup after Escape does not reopen a dismissed suggest popup, and event.isComposing is respected.
+  input.value = '#读';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  expect(input.dispatch('keydown', { key: 'Enter', isComposing: true }).defaultPrevented).toBe(false);
+  expect(suggest.hidden).toBe(false);
+  input.dispatch('keydown', { key: 'Escape' });
+  expect(suggest.hidden).toBe(true);
+  input.dispatch('keyup', { key: 'Meta' });
+  input.dispatch('keyup', { key: 'Shift' });
+  expect(suggest.hidden).toBe(true);
+
+  // Selecting all text (Mod+A) while suggest is open invalidates completion and passes Enter through.
+  input.focus();
+  input.value = '今晚 #读';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  input.setSelectionRange(0, input.value.length);
+  const enterWithSelection = input.dispatch('keydown', { key: 'Enter' });
+  expect(enterWithSelection.defaultPrevented).toBe(false);
+  expect(suggest.hidden).toBe(true);
+  expect(input.value).toBe('今晚 #读');
+
+  // store.list error degrades safely to loaded rows and stays dirty so the next query recovers automatically.
+  const oldFile = files.get(oldId)!;
+  oldFile.stat.mtime += 1;
+  posts.set(oldId, { text: '更新旧笔记 #新缓存标签' });
+  app.metadataCache.getFileCache = (file: TFile) =>
+    file === oldFile ? { tags: [{ tag: '#新缓存标签' }] } : null;
+  store.list.mockImplementationOnce(() => { throw new PostError('occupied', ROOT); });
+  for (const cb of app.metadataCache.listeners.get('resolved') ?? []) cb();
+  input.focus();
+  input.value = '#';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  expect(suggest.children[0]?.find(c => c.cls === 'murmline-suggest-tag')?.textContent).toBe('#读书');
+
+  // Next query retries store.list() automatically and lazily validates the updated unread file.
+  input.value = '#新缓存';
+  input.dispatch('input');
+  await vi.waitFor(() => {
+    expect(suggest.hidden).toBe(false);
+    expect(suggest.children[0]?.find(c => c.cls === 'murmline-suggest-tag')?.textContent).toBe('#新缓存标签');
+  });
+
+  // Immediately after publish(), the new tag is available in both composer and search even before flush reads it back.
+  const gate = deferred<{ text: string }>();
+  store.readPost.mockImplementationOnce(() => gate.promise);
+  input.value = '夜深 #晚安';
+  await view['publish']();
+  input.focus();
+  input.value = '#晚';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  expect(suggest.children[0]?.find(c => c.cls === 'murmline-suggest-tag')?.textContent).toBe('#晚安');
+
+  searchInput.focus();
+  searchInput.value = '#晚';
+  searchInput.dispatch('input');
+  expect(searchSuggest.hidden).toBe(false);
+  expect(searchSuggest.children[0]?.find(c => c.cls === 'murmline-suggest-tag')?.textContent).toBe('#晚安');
+
+  gate.resolve({ text: '夜深 #晚安' });
+  await view['serial'];
+});
+
+it('renders external links and wikilinks safely and validates targets before opening (A30-A34)', async () => {
+  Notice.history = [];
+  const a = key(start);
+  const targetFile = new MockTFile('Notes/笔记A.md');
+  const sourceFile = new MockTFile(postPath(a));
+  const store = {
+    list: () => [a],
+    file: (id: string) => id === a ? sourceFile : null,
+    readPost: vi.fn(async () => ({
+      text: '看 https://example.com/a，参考 [[笔记A]]、[[笔记B#小节|别名]]、[[#本地]] 和 [[缺失笔记]]',
+    })),
+  };
+  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang);
+  const openLinkText = vi.fn(async () => {});
+  const app = view.app as unknown as {
+    workspace: { openLinkText: typeof openLinkText };
+    metadataCache: { getFirstLinkpathDest: (linkpath: string, sourcePath: string) => TFile | null };
+  };
+  app.workspace.openLinkText = openLinkText;
+  app.metadataCache.getFirstLinkpathDest = (linkpath: string) =>
+    linkpath === '笔记A' || linkpath === '笔记B' ? (targetFile as unknown as TFile) : null;
+
+  await view.onOpen();
+  const root = view.contentEl as unknown as TestElement;
+  await vi.waitFor(() => expect(root.find(el => el.cls === 'murmline-link')).toBeDefined());
+
+  const urlEl = root.find(el => el.cls === 'murmline-link')!;
+  expect(urlEl.textContent).toBe('https://example.com/a');
+  expect(urlEl.attributes.get('href')).toBe('https://example.com/a');
+  expect(urlEl.attributes.get('target')).toBe('_blank');
+
+  const wikilinks = root.children.flatMap(function walk(el): TestElement[] {
+    return [
+      ...(el.cls === 'murmline-wikilink' ? [el] : []),
+      ...el.children.flatMap(walk),
+    ];
+  });
+  expect(wikilinks.map(el => el.textContent)).toEqual(['笔记A', '别名', '#本地', '缺失笔记']);
+  expect(wikilinks[1]?.attributes.get('title')).toBe('笔记B#小节');
+
+  // Selection blocks pointer clicks on both external links and wikilinks, but keyboard still works.
+  const win = root.ownerDocument.defaultView as unknown as {
+    getSelection?: () => { isCollapsed: boolean; toString: () => string; anchorNode: unknown; focusNode: unknown };
+  };
+  win.getSelection = () => ({ isCollapsed: false, toString: () => 'https', anchorNode: urlEl, focusNode: urlEl });
+  expect(urlEl.click(1)).toBe(false);
+  expect(urlEl.click(0)).toBe(true);
+
+  const linkA = wikilinks[0]!;
+  win.getSelection = () => ({ isCollapsed: false, toString: () => '笔记A', anchorNode: linkA, focusNode: linkA });
+  linkA.click(1);
+  expect(openLinkText).not.toHaveBeenCalled();
+  linkA.click(0);
+  await vi.waitFor(() => expect(openLinkText).toHaveBeenCalledWith('笔记A', postPath(a), 'tab'));
+  win.getSelection = undefined;
+
+  // Same-file anchor uses store.file(sourceId).
+  wikilinks[2]!.click(1);
+  await vi.waitFor(() => expect(openLinkText).toHaveBeenCalledWith('#本地', postPath(a), 'tab'));
+
+  // Missing wikilink shows Notice without creating a blank note via openLinkText.
+  openLinkText.mockClear();
+  wikilinks[3]!.click(1);
+  expect(openLinkText).not.toHaveBeenCalled();
+  expect(Notice.history).toContain(lang.t.linkMissing);
 });

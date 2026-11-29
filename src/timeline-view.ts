@@ -2,8 +2,10 @@ import { ItemView, Menu, Notice, Scope, setIcon, TFile, type TAbstractFile, type
 import { DeleteModal } from './delete-modal';
 import { errorDetail, Feed, type SearchBegin } from './feed';
 import type { Language } from './i18n';
-import { createdAt, dayKey, dayLabel, draft, inspect, LIMIT, localTime, Post, postPath, ROOT } from './post';
+import { createdAt, dayKey, dayLabel, draft, inspect, LIMIT, localTime, Post, postPath, ROOT, splitLinkpath } from './post';
 import { CREATED, PostError, PostStore } from './post-store';
+import { TagIndex } from './tag-index';
+import { TagSuggest } from './tag-suggest';
 import { TimelineList } from './timeline-list';
 
 export const VIEW = 'murmline-timeline';
@@ -17,6 +19,9 @@ type Quoting = { id: string; text: string; missing?: boolean };
 
 export class TimelineView extends ItemView {
   private readonly feed: Feed;
+  private tagIndex!: TagIndex;
+  private composerSuggest?: TagSuggest;
+  private searchSuggest?: TagSuggest;
   private list!: TimelineList;
   private input!: HTMLTextAreaElement;
   private counter!: HTMLElement;
@@ -70,8 +75,18 @@ export class TimelineView extends ItemView {
       return false;
     });
     this.scope.register([], 'Escape', event => {
-      if (event.target !== this.searchInput || event.isComposing || this.composing) return;
+      if (event.isComposing || this.composing) return;
+      if (event.target === this.input && this.composerSuggest?.isOpen) {
+        event.stopPropagation();
+        this.composerSuggest.close(true);
+        return false;
+      }
+      if (event.target !== this.searchInput) return;
       event.stopPropagation();
+      if (this.searchSuggest?.isOpen) {
+        this.searchSuggest.close(true);
+        return false;
+      }
       if (this.searchInput.value) {
         this.searchInput.value = '';
         this.applySearch('');
@@ -86,6 +101,13 @@ export class TimelineView extends ItemView {
   override async onOpen() {
     this.live = true;
     const { t } = this.lang;
+    this.tagIndex = new TagIndex(
+      this.app,
+      this.store,
+      () => this.feed.cachedRows,
+      () => this.refreshOpenSuggest(),
+      () => this.live,
+    );
     const root = this.contentEl;
     root.empty();
     root.addClass('murmline-view');
@@ -112,13 +134,38 @@ export class TimelineView extends ItemView {
     this.counter = controls.createSpan({ cls: 'murmline-count' });
     this.send = controls.createEl('button', { cls: 'mod-cta' });
     this.feedback = composer.createDiv({ attr: { role: 'status' }, cls: 'murmline-feedback' });
+    this.composerSuggest = new TagSuggest({
+      input: this.input,
+      host: composer,
+      allowCjkBreak: true,
+      isComposing: () => this.composing,
+      isDisabled: () => this.saving,
+      listLabel: t.tagSuggestions,
+      lookup: prefix => this.tagIndex.query(prefix),
+      onSelect: () => {
+        this.pending = undefined;
+        this.feedback.empty();
+        this.updateComposer();
+        this.input.focus();
+      },
+    });
     this.input.oninput = () => {
       this.pending = undefined;
       this.feedback.empty();
       this.updateComposer();
     };
-    this.registerDomEvent(column, 'compositionstart', () => { this.composing = true; });
-    this.registerDomEvent(column, 'compositionend', () => { this.composing = false; this.updateComposer(); });
+    this.registerDomEvent(column, 'compositionstart', () => {
+      this.composing = true;
+      this.composerSuggest?.close();
+      this.searchSuggest?.close();
+    });
+    this.registerDomEvent(column, 'compositionend', () => {
+      this.composing = false;
+      this.updateComposer();
+      const active = this.contentEl.ownerDocument.activeElement;
+      if (active === this.input) this.composerSuggest?.refresh();
+      else if (active === this.searchInput) this.searchSuggest?.refresh();
+    });
     this.registerDomEvent(column, 'focusout', () => {
       if (this.composing) { this.composing = false; this.updateComposer(); }
     });
@@ -139,21 +186,36 @@ export class TimelineView extends ItemView {
     setIcon(this.searchClear, 'x');
     this.searchClear.hidden = true;
     this.searchClear.onclick = () => {
+      this.searchSuggest?.close();
       this.searchInput.value = '';
       this.updateSearchClear();
       this.searchInput.focus();
       this.applySearch('');
     };
+    this.searchSuggest = new TagSuggest({
+      input: this.searchInput,
+      host: this.searchBar,
+      allowCjkBreak: false,
+      isComposing: () => this.composing,
+      listLabel: t.tagSuggestions,
+      lookup: prefix => this.tagIndex.query(prefix),
+      onSelect: () => {
+        this.updateSearchClear();
+        this.applySearch(this.searchInput.value);
+        this.searchInput.focus();
+      },
+    });
     this.searchInput.oninput = () => { this.updateSearchClear(); this.scheduleSearch(false); };
     this.searchStatus = column.createDiv({ cls: 'murmline-search-status', attr: { role: 'status', 'aria-live': 'polite' } });
     this.searchStatus.hidden = true;
 
     this.list = new TimelineList(column.createDiv(), root, this.lang, {
       menu: (post, button) => this.menu(post, button),
-      retry: id => void this.run(async () => { await this.feed.reload(id); }),
+      retry: id => void this.run(async () => { await this.feed.reload(id); this.tagIndex.invalidate(); }),
       quote: id => this.revealQuote(id),
       retryQuote: id => void this.run(async () => { await this.feed.retryQuote(id); }),
       tag: tag => this.toggleTag(tag),
+      wikilink: (linkpath, sourceId) => void this.openWikilink(linkpath, sourceId),
     });
     this.status = column.createDiv({ cls: 'murmline-status', attr: { role: 'status' } });
     this.older = column.createEl('button', { cls: 'murmline-older' });
@@ -175,9 +237,13 @@ export class TimelineView extends ItemView {
         this.fileChanged(file, file.path);
       }));
       this.registerEvent(this.app.metadataCache.on('changed', (file, _data, cache) => {
+        if (file.path.startsWith(ROOT + '/')) this.tagIndex.invalidate();
         for (const id of this.store.metadataChanged(file, cache.frontmatter?.[CREATED])) {
           this.change(file.path, id);
         }
+      }));
+      this.registerEvent(this.app.metadataCache.on('resolved', () => {
+        this.tagIndex.invalidate();
       }));
       this.page();
     });
@@ -215,6 +281,7 @@ export class TimelineView extends ItemView {
 
   private change(path: string, id: string | null, moved = false) {
     if (!this.live || !(path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path) || id)) return;
+    this.tagIndex.invalidate();
     this.dirty.add(id ?? path);
     if (!this.queuedChanges) {
       this.queuedChanges = true;
@@ -236,8 +303,17 @@ export class TimelineView extends ItemView {
       this.flushError = this.describeLoadError(error);
       return false;
     }
+    this.tagIndex.invalidate();
     this.flushError = '';
+    this.refreshOpenSuggest();
     return true;
+  }
+
+  private refreshOpenSuggest() {
+    if (!this.live) return;
+    const active = this.contentEl.ownerDocument.activeElement;
+    if (active === this.input) this.composerSuggest?.refresh(false);
+    else if (active === this.searchInput) this.searchSuggest?.refresh(false);
   }
 
   private page(keyboard = false) {
@@ -252,6 +328,7 @@ export class TimelineView extends ItemView {
         if (this.dirty.size && (!await this.flush() || token !== this.feed.session)) return;
         const first = !this.ready || this.feed.more ? await this.feed.page(() => this.live, token) : undefined;
         this.ready = true;
+        this.tagIndex.invalidate();
         if (keyboard && token === this.feed.session) this.pageFocus = first ?? [...this.feed.rows.keys()].sort()[0] ?? null;
       } finally {
         if (this.pageToken === token) this.pageToken = undefined;
@@ -299,6 +376,7 @@ export class TimelineView extends ItemView {
     const { t } = this.lang;
     const hasContent = this.feed.rows.size > 0 || (this.ready && this.feed.more);
     this.searchBar.hidden = !searching && !hasContent;
+    if (this.searchBar.hidden) this.searchSuggest?.close();
     let status = '';
     if (searching && !error) {
       if (loading) status = t.searching;
@@ -356,6 +434,7 @@ export class TimelineView extends ItemView {
   }
 
   private toggleTag(value: string) {
+    this.searchSuggest?.close();
     const next = this.searchInput.value.trim().toLowerCase() === value.toLowerCase() ? '' : value;
     this.searchInput.value = next;
     this.updateSearchClear();
@@ -446,6 +525,7 @@ export class TimelineView extends ItemView {
   private async publish() {
     const body = inspect(this.input.value);
     if (!body.valid || this.saving || this.composing) return;
+    this.composerSuggest?.close();
     const post = this.pending ??= draft(body.text, this.quoting?.id);
     this.saving = true;
     this.feedback.empty();
@@ -465,6 +545,7 @@ export class TimelineView extends ItemView {
     this.input.value = '';
     this.updateQuoteBar();
     this.updateComposer();
+    this.tagIndex.remember(post.id, body.text);
     this.change(postPath(post.id), post.id);
     this.focusComposer();
   }
@@ -479,6 +560,23 @@ export class TimelineView extends ItemView {
   private async openFile(file: import('obsidian').TFile) {
     try { await this.app.workspace.getLeaf('tab').openFile(file); }
     catch { new Notice(this.lang.t.gone); }
+  }
+
+  private async openWikilink(linkpath: string, sourceId: string) {
+    const { path } = splitLinkpath(linkpath);
+    const sourcePath = postPath(sourceId);
+    const dest = path
+      ? this.app.metadataCache.getFirstLinkpathDest(path, sourcePath)
+      : this.store.file(sourceId);
+    if (!dest) {
+      new Notice(this.lang.t.linkMissing);
+      return;
+    }
+    try {
+      await this.app.workspace.openLinkText(linkpath, sourcePath, 'tab');
+    } catch {
+      new Notice(this.lang.t.linkMissing);
+    }
   }
 
   private stamp(id: string) {
@@ -551,6 +649,8 @@ export class TimelineView extends ItemView {
       this.contentEl.ownerDocument.defaultView?.clearTimeout(this.searchTimer);
       this.searchTimer = undefined;
     }
+    this.composerSuggest?.destroy();
+    this.searchSuggest?.destroy();
     this.list?.clear();
     this.modal?.closeWithView();
     this.contentEl.empty();
