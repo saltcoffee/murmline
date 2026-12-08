@@ -112,9 +112,53 @@ export class TimelineView extends ItemView {
     root.empty();
     root.addClass('murmline-view');
     const column = root.createDiv({ cls: 'murmline-column' });
-    const composer = column.createDiv({ cls: 'murmline-composer' });
+    const header = column.createDiv({ cls: 'murmline-header' });
+    const brand = header.createDiv({ cls: 'murmline-brand' });
+    const brandIcon = brand.createSpan({ cls: 'murmline-brand-icon', attr: { 'aria-hidden': 'true' } });
+    setIcon(brandIcon, 'feather');
+    brand.createEl('h2', { cls: 'murmline-brand-title', text: 'Murmline' });
 
-    this.quoteBar = composer.createDiv({ cls: 'murmline-quote-bar' });
+    this.searchBar = header.createDiv({ cls: 'murmline-search' });
+    this.searchBar.hidden = true;
+    const searchIcon = this.searchBar.createSpan({ cls: 'murmline-search-icon', attr: { 'aria-hidden': 'true' } });
+    setIcon(searchIcon, 'search');
+    const searchId = nextLabelId('search');
+    this.searchBar.createEl('label', { cls: 'murmline-sr-only', text: t.searchPlaceholder, attr: { for: searchId } });
+    this.searchInput = this.searchBar.createEl('input', {
+      cls: 'murmline-search-input',
+      attr: { id: searchId, role: 'searchbox', inputmode: 'search', placeholder: t.searchPlaceholder },
+    });
+    this.searchClear = this.searchBar.createEl('button', {
+      cls: 'clickable-icon murmline-search-clear', attr: { 'aria-label': t.clearSearch, type: 'button' },
+    });
+    setIcon(this.searchClear, 'x');
+    this.searchClear.hidden = true;
+    this.searchClear.onclick = () => {
+      this.searchSuggest?.close();
+      this.searchInput.value = '';
+      this.updateSearchClear();
+      this.searchInput.focus();
+      this.applySearch('');
+    };
+    this.searchSuggest = new TagSuggest({
+      input: this.searchInput,
+      host: this.searchBar,
+      allowCjkBreak: false,
+      isComposing: () => this.composing,
+      listLabel: t.tagSuggestions,
+      lookup: prefix => this.tagIndex.query(prefix),
+      onSelect: () => {
+        this.updateSearchClear();
+        this.applySearch(this.searchInput.value);
+        this.searchInput.focus();
+      },
+    });
+    this.searchInput.oninput = () => { this.updateSearchClear(); this.scheduleSearch(false); };
+
+    const composer = column.createDiv({ cls: 'murmline-composer' });
+    const composerBox = composer.createDiv({ cls: 'murmline-composer-box' });
+
+    this.quoteBar = composerBox.createDiv({ cls: 'murmline-quote-bar' });
     this.quoteBar.hidden = true;
     const quoteBarBody = this.quoteBar.createDiv({ cls: 'murmline-quote-bar-body' });
     this.quoteBarLabel = quoteBarBody.createDiv({ cls: 'murmline-quote-bar-label' });
@@ -126,11 +170,11 @@ export class TimelineView extends ItemView {
     this.quoteBarCancel.onclick = () => this.cancelQuote();
 
     const inputId = nextLabelId('input');
-    composer.createEl('label', { cls: 'murmline-sr-only', text: t.input, attr: { for: inputId } });
-    this.input = composer.createEl('textarea', {
-      attr: { id: inputId, placeholder: t.placeholder, rows: '3' },
+    composerBox.createEl('label', { cls: 'murmline-sr-only', text: t.input, attr: { for: inputId } });
+    this.input = composerBox.createEl('textarea', {
+      attr: { id: inputId, placeholder: t.placeholder, rows: '2' },
     });
-    const controls = composer.createDiv({ cls: 'murmline-controls' });
+    const controls = composerBox.createDiv({ cls: 'murmline-controls' });
     this.counter = controls.createSpan({ cls: 'murmline-count' });
     this.send = controls.createEl('button', { cls: 'mod-cta' });
     this.feedback = composer.createDiv({ attr: { role: 'status' }, cls: 'murmline-feedback' });
@@ -172,40 +216,6 @@ export class TimelineView extends ItemView {
     this.send.onclick = () => void this.publish();
     this.updateComposer();
 
-    this.searchBar = column.createDiv({ cls: 'murmline-search' });
-    this.searchBar.hidden = true;
-    const searchId = nextLabelId('search');
-    this.searchBar.createEl('label', { cls: 'murmline-sr-only', text: t.searchPlaceholder, attr: { for: searchId } });
-    this.searchInput = this.searchBar.createEl('input', {
-      cls: 'murmline-search-input',
-      attr: { id: searchId, role: 'searchbox', inputmode: 'search', placeholder: t.searchPlaceholder },
-    });
-    this.searchClear = this.searchBar.createEl('button', {
-      cls: 'clickable-icon murmline-search-clear', attr: { 'aria-label': t.clearSearch, type: 'button' },
-    });
-    setIcon(this.searchClear, 'x');
-    this.searchClear.hidden = true;
-    this.searchClear.onclick = () => {
-      this.searchSuggest?.close();
-      this.searchInput.value = '';
-      this.updateSearchClear();
-      this.searchInput.focus();
-      this.applySearch('');
-    };
-    this.searchSuggest = new TagSuggest({
-      input: this.searchInput,
-      host: this.searchBar,
-      allowCjkBreak: false,
-      isComposing: () => this.composing,
-      listLabel: t.tagSuggestions,
-      lookup: prefix => this.tagIndex.query(prefix),
-      onSelect: () => {
-        this.updateSearchClear();
-        this.applySearch(this.searchInput.value);
-        this.searchInput.focus();
-      },
-    });
-    this.searchInput.oninput = () => { this.updateSearchClear(); this.scheduleSearch(false); };
     this.searchStatus = column.createDiv({ cls: 'murmline-search-status', attr: { role: 'status', 'aria-live': 'polite' } });
     this.searchStatus.hidden = true;
 
@@ -459,6 +469,10 @@ export class TimelineView extends ItemView {
     this.quoteBarCancel.disabled = this.saving;
     this.send.disabled = this.saving || !valid;
     this.send.setText(this.saving ? t.posting : t.post);
+    if (this.input.style && typeof this.input.scrollHeight === 'number') {
+      this.input.style.height = 'auto';
+      this.input.style.height = Math.min(220, Math.max(56, this.input.scrollHeight)) + 'px';
+    }
   }
 
   private startQuote(post: Post) {

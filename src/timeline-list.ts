@@ -13,7 +13,7 @@ type Handlers = {
 };
 
 type Item = {
-  el: HTMLElement; divider: HTMLElement; time: HTMLElement; body: HTMLElement;
+  el: HTMLElement; divider: HTMLElement; time: HTMLElement; content: HTMLElement; body: HTMLElement;
   action: HTMLButtonElement; quote?: HTMLElement; quoteMeta?: HTMLElement;
   highlightTimer?: number; row?: Row; dateKey?: string; clock?: string;
 };
@@ -26,11 +26,14 @@ export class TimelineList {
   private create(): Item {
     const el = this.container.createEl('article', { cls: 'murmline-entry' });
     const divider = el.createEl('h3', { cls: 'murmline-divider' });
-    const header = el.createDiv({ cls: 'murmline-meta' });
-    const time = header.createEl('time');
-    const action = header.createEl('button', { cls: 'clickable-icon murmline-action' });
-    const body = el.createDiv({ cls: 'murmline-body' });
-    return { el, divider, time, body, action };
+    const row = el.createDiv({ cls: 'murmline-row' });
+    const time = row.createEl('time', { cls: 'murmline-time' });
+    const rail = row.createDiv({ cls: 'murmline-rail', attr: { 'aria-hidden': 'true' } });
+    rail.createSpan({ cls: 'murmline-dot' });
+    const content = row.createDiv({ cls: 'murmline-content' });
+    const body = content.createDiv({ cls: 'murmline-body' });
+    const action = row.createEl('button', { cls: 'clickable-icon murmline-action' });
+    return { el, divider, time, content, body, action };
   }
 
   render(rows: Map<string, Row>, clock: string) {
@@ -58,18 +61,24 @@ export class TimelineList {
     let next = this.container.firstElementChild;
     let previousDay = '';
     const now = new Date();
-    for (const id of ids) {
+    const dates = ids.map(id => createdAt(id));
+    const keys = dates.map(date => dayKey(date));
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
       const row = rows.get(id)!;
       const item = this.items.get(id) ?? this.create();
       this.items.set(id, item);
       item.el.dataset.id = id;
       if (item.el !== next) this.container.insertBefore(item.el, next);
       next = item.el.nextElementSibling;
-      const date = createdAt(id);
-      const key = dayKey(date);
+      const date = dates[i]!;
+      const key = keys[i]!;
       const divider = key !== previousDay;
+      const dayEnd = keys[i + 1] !== key;
       const time = localTime(date);
       const clockChanged = item.clock !== clock;
+      item.el.classList.toggle('is-day-start', divider);
+      item.el.classList.toggle('is-day-end', dayEnd);
       if ('text' in row && (item.row !== row || clockChanged)) {
         item.action.setAttribute('aria-label', this.lang.t.more + ' · ' + time);
       }
@@ -93,6 +102,7 @@ export class TimelineList {
       if ('text' in row) {
         this.fillBody(item.body, id, row.text);
         item.action.empty();
+        item.action.classList.remove('is-retry');
         setIcon(item.action, 'ellipsis');
         item.action.title = t.more;
         item.action.onclick = () => this.handlers.menu({ id, text: row.text, quoteId: row.quote?.id }, item.action);
@@ -100,12 +110,14 @@ export class TimelineList {
       } else {
         item.body.setText([t.readError, errorDetail(row.error, t)].filter(Boolean).join(' '));
         item.action.setText(t.retry);
+        item.action.classList.add('is-retry');
         item.action.setAttribute('aria-label', t.retry);
         item.action.title = t.retry;
         item.action.onclick = () => this.handlers.retry(id);
         item.quote?.remove();
         item.quote = undefined;
         item.quoteMeta = undefined;
+        item.el.classList.remove('has-quote');
       }
     }
     if (active && this.container.contains(active) && active !== this.container.ownerDocument.activeElement)
@@ -162,10 +174,11 @@ export class TimelineList {
     item.quote = undefined;
     item.quoteMeta = undefined;
     const quote = row.quote;
+    item.el.classList.toggle('has-quote', !!quote);
     if (!quote) return;
     const { t } = this.lang;
     if (quote.status === 'ok') {
-      const card = item.el.createEl('button', { cls: 'murmline-quote' , attr: { type: 'button' } });
+      const card = item.content.createEl('button', { cls: 'murmline-quote' , attr: { type: 'button' } });
       item.quoteMeta = card.createDiv({ cls: 'murmline-quote-meta', text: this.quoteLabel(quote.id, now) });
       card.createDiv({ cls: 'murmline-quote-text', text: quote.text });
       card.onclick = event => {
@@ -173,11 +186,11 @@ export class TimelineList {
       };
       item.quote = card;
     } else if (quote.status === 'missing') {
-      const card = item.el.createDiv({ cls: 'murmline-quote is-missing' });
+      const card = item.content.createDiv({ cls: 'murmline-quote is-missing' });
       card.createSpan({ cls: 'murmline-quote-meta', text: t.quoteDeleted });
       item.quote = card;
     } else {
-      const card = item.el.createDiv({ cls: 'murmline-quote is-error' });
+      const card = item.content.createDiv({ cls: 'murmline-quote is-error' });
       card.createSpan({ cls: 'murmline-quote-meta', text: t.quoteFailed });
       const retry = card.createEl('button', { cls: 'murmline-quote-retry', text: t.retry, attr: { type: 'button' } });
       retry.onclick = () => this.handlers.retryQuote(row.id);

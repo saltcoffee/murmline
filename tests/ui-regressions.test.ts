@@ -764,3 +764,43 @@ it('renders external links and wikilinks safely and validates targets before ope
   expect(openLinkText).not.toHaveBeenCalled();
   expect(Notice.history).toContain(lang.t.linkMissing);
 });
+
+it('renders header search bar and day-scoped timeline rail state classes', async () => {
+  const day1 = new Date(2026, 10, 20, 10, 18).getTime();
+  const day2Morning = new Date(2026, 10, 24, 10, 27).getTime();
+  const day2Noon = new Date(2026, 10, 24, 13, 24).getTime();
+  const id1 = key(day1);
+  const id2a = key(day2Morning);
+  const id2b = key(day2Noon);
+  const posts = new Map<string, { text: string; quoteId?: string }>([
+    [id1, { text: 'older thought', quoteId: key(day1 - 1000) }],
+    [id2a, { text: 'morning thought' }],
+    [id2b, { text: 'noon thought' }],
+  ]);
+  const store = {
+    list: () => [id1, id2a, id2b],
+    file: (id: string) => (posts.has(id) ? { stat: { mtime: 1, size: 1 } } : null),
+    readPost: vi.fn(async (id: string) => posts.get(id) ?? null),
+  };
+  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang);
+  await view.onOpen();
+  const root = view.contentEl as unknown as TestElement;
+  await vi.waitFor(() => expect(root.find(el => el.dataset.id === id1)).toBeDefined());
+
+  const header = root.find(el => el.cls === 'murmline-header')!;
+  expect(header.find(el => el.cls === 'murmline-brand-title')?.textContent).toBe('Murmline');
+  expect(header.find(el => el.cls === 'murmline-search')).toBeDefined();
+
+  const entry2b = root.find(el => el.dataset.id === id2b)!;
+  const entry2a = root.find(el => el.dataset.id === id2a)!;
+  const entry1 = root.find(el => el.dataset.id === id1)!;
+
+  expect(entry2b.classList.contains('is-day-start')).toBe(true);
+  expect(entry2b.classList.contains('is-day-end')).toBe(false);
+  expect(entry2a.classList.contains('is-day-start')).toBe(false);
+  expect(entry2a.classList.contains('is-day-end')).toBe(true);
+  expect(entry1.classList.contains('is-day-start')).toBe(true);
+  expect(entry1.classList.contains('is-day-end')).toBe(true);
+  expect(entry1.classList.contains('has-quote')).toBe(true);
+  expect(entry1.find(el => el.cls === 'murmline-content')?.find(el => el.cls.includes('murmline-quote'))).toBeDefined();
+});
