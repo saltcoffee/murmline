@@ -469,9 +469,10 @@ export class TimelineView extends ItemView {
     this.quoteBarCancel.disabled = this.saving;
     this.send.disabled = this.saving || !valid;
     this.send.setText(this.saving ? t.posting : t.post);
-    if (this.input.style && typeof this.input.scrollHeight === 'number') {
-      this.input.style.height = 'auto';
-      this.input.style.height = Math.min(220, Math.max(56, this.input.scrollHeight)) + 'px';
+    if (typeof this.input.setCssProps === 'function' && typeof this.input.scrollHeight === 'number') {
+      this.input.setCssProps({ '--murmline-composer-height': 'auto' });
+      const height = Math.min(220, Math.max(56, this.input.scrollHeight));
+      this.input.setCssProps({ '--murmline-composer-height': height + 'px' });
     }
   }
 
