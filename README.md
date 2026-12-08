@@ -6,13 +6,9 @@ Keep a private timeline inside Obsidian. Write up to 140 characters at a time, a
 
 ## Install
 
-Murmline requires Obsidian **1.8.7 or later** on desktop or mobile.
-
-1. Download `main.js`, `manifest.json`, and `styles.css` from the latest version under [GitHub Releases](https://github.com/saltcoffee/murmline/releases).
-2. In your vault, create the folder `.obsidian/plugins/murmline/` and place the three files directly inside it.
-3. Restart Obsidian. In **Settings → Community plugins**, enable community plugins if prompted, then turn on **Murmline**.
-
-If you used the original Murmur release, disable Murmur and rename your vault’s `Murmur/` folder to `Murmline/` before posting. Your existing thoughts will appear in the timeline.
+1. Open **Settings → Community plugins** in Obsidian.
+2. Select **Browse** and search for **Murmline**.
+3. Select **Install**, then **Enable**.
 
 ## Write a thought
 

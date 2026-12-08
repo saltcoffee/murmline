@@ -6,13 +6,9 @@
 
 ## 安装
 
-支持桌面端和移动端 Obsidian，最低版本为 **1.8.7**。
-
-1. 打开 [GitHub Releases](https://github.com/saltcoffee/murmline/releases)，从最新版本的附件中下载 `main.js`、`manifest.json` 和 `styles.css`。
-2. 在仓库中创建 `.obsidian/plugins/murmline/` 文件夹，把这三个文件直接放进去。
-3. 重启 Obsidian，打开 **设置 → 第三方插件**，按提示允许使用第三方插件，然后启用 **Murmline**。
-
-如果你用过旧版 Murmur，请先停用旧插件，并在首次发布前将仓库中的 `Murmur/` 文件夹改名为 `Murmline/`。原有想法会出现在时间线中。
+1. 打开 Obsidian「设置 → 第三方插件」。
+2. 点击「浏览」，搜索 **Murmline**。
+3. 点击「安装」，然后「启用」。
 
 ## 记录想法
 

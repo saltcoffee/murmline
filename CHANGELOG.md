@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.6
+
+### English
+
+- Redesign the Murmline view with a unified top header containing the brand title and inline search box (wrapping cleanly on narrow screens).
+- Refine the thought composer into a borderless-footer card with auto-resizing input, no native resize handle, and a softer disabled state for the Post button when empty.
+- Upgrade the timeline to a date-grouped vertical rail layout with tabular timestamps, day-scoped connector lines, tinted quote cards, and calmer row hover actions.
+
+### 简体中文
+
+- 重新设计 Murmline 顶部栏，将品牌标题与搜索框合并为单行排布（窄屏下自动换行适配）。
+- 优化想法输入区为一体化卡片，移除原生拖拽缩放角标与内部分隔线，支持随内容自动增高，并在空输入时柔和置灰「发布」按钮。
+- 升级时间线为按日期分组的竖向时间轴布局，采用等宽时间戳、按日精准起止的时间轴连线、柔和底色引用块以及更克制的行末操作按钮。
+
 ## 0.2.5
 
 ### English
