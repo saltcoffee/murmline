@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.7
+
+### English
+
+- Update composer auto-resize to use Obsidian's `setCssProps` with a CSS custom property instead of direct `.style.height` assignment to satisfy Obsidian plugin review guidelines.
+
+### 简体中文
+
+- 将输入框自动增高逻辑改为通过 Obsidian 的 `setCssProps` 配合 CSS 自定义变量实现，移除直接赋值 `.style.height`，以符合 Obsidian 社区插件审核规范。
+
 ## 0.2.6
 
 ### English

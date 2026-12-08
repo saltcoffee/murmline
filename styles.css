@@ -132,6 +132,7 @@
 .murmline-view .murmline-composer textarea {
   display: block;
   width: 100%;
+  height: var(--murmline-composer-height, auto);
   min-height: 56px;
   max-height: 220px;
   overflow-y: auto;
