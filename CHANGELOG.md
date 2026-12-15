@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.0
+
+### English
+
+- Add **All / Likes** navigation below the composer and an inline action bar beneath each thought with a heart button to like or unlike thoughts without modifying their Markdown files or timestamps.
+- Add an inline quote button beneath each thought showing the direct quote count across the vault (hidden when zero or while verifying), and remove the duplicate Quote entry from the More menu.
+- Add the **Quick capture** command (`quick-capture`) to jot down a thought in a lightweight modal without leaving your active note, changing its selection, or opening the timeline.
+- Add shared local draft persistence (including quote target and safe recovery/verification for interrupted publishes) across both the timeline composer and Quick capture modal.
+- Add `[[` note wikilink autocomplete in both composers, ranking by basename prefix, basename substring, path substring, and recency, with disambiguated folder paths for duplicate note names.
+
+### 简体中文
+
+- 在输入卡片下方新增「全部 / 喜欢」导航，并在每条记录正文下方常显爱心与引用操作栏；点赞与取消点赞保存在插件数据中，不修改原 Markdown 文件内容或修改时间。
+- 记录下方的引用箭头支持一键进入引用输入态，并在有直接引用时显示全库直接引用次数（零次或统计未完成时隐藏），同时移除「更多」菜单中重复的引用入口。
+- 新增 **快速记录** 命令（`quick-capture`），无需切换当前笔记、不改变选区、也不必先打开时间线即可随时记下一条想法。
+- 新增本机单仓库共享草稿自动保存与恢复（包含引用目标，并支持中断发布后的安全核对与恢复），时间线与快速记录弹窗实时共享同一份草稿。
+- 在时间线输入框与快速记录弹窗新增 `[[` 笔记双链补全，按文件名开头、文件名包含、路径包含及最近修改排序，自动区分同名笔记目录。
+
 ## 0.2.7
 
 ### English

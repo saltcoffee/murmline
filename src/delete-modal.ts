@@ -16,7 +16,8 @@ export class DeleteModal extends Modal {
   private retry!: HTMLButtonElement;
 
   constructor(private store: PostStore, private lang: Language, private post: Post,
-    private target: TFile, private finished: (deleted: boolean) => void) {
+    private target: TFile, private finished: (deleted: boolean) => void,
+    private onDeleted?: (id: string) => void) {
     super(store.app);
   }
 
@@ -85,6 +86,7 @@ export class DeleteModal extends Modal {
           this.cancel.disabled = true;
           this.status.setText(this.lang.t.deleting);
         });
+      if (result === 'deleted') this.onDeleted?.(this.post.id);
       if (revision !== this.revision || result === 'stale') return;
       if (result === 'changed') return void this.refresh(true);
       if (result === 'gone') return this.dismissGone();
