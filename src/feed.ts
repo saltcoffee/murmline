@@ -1,4 +1,5 @@
 import type { TFile } from 'obsidian';
+import type { ScopeName } from './likes-store';
 import { isPostId, matchesQuery, parseQuery, postPath, ROOT, type ParsedQuery } from './post';
 import { PostError, type PostStore } from './post-store';
 
@@ -15,7 +16,8 @@ const PAGE_SIZE = 50;
 const SEARCH_BATCH = 40;
 type Store = Pick<PostStore, 'list' | 'readPost' | 'file'>;
 
-type FileRevision = { file: TFile; ctime: number; mtime: number; size: number };
+export type FileRevision = { file: TFile; ctime: number; mtime: number; size: number };
+export type VerifiedSeed = { id: string; quoteId?: string; revision: FileRevision };
 
 function revision(file: TFile): FileRevision {
   const { ctime, mtime, size } = file.stat;
@@ -46,7 +48,12 @@ function setSortedId(ids: string[], id: string, present: boolean) {
   } else if (present) ids.splice(lo, 0, id);
 }
 
-export type SearchBegin = { token: number; searching: boolean };
+export type SearchBegin = {
+  token: number;
+  searching: boolean;
+  filtered: boolean;
+  hasQuery: boolean;
+};
 
 // Unread IDs can lie between displayed rows when a sync batch spans the
 // current window. Keep them until a page consumes them, irrespective of age.
@@ -59,10 +66,13 @@ export class Feed {
 
   private hits?: Map<string, Row>;
   private query?: ParsedQuery;
+  private currentScope: ScopeName = 'all';
+  private likedIds?: Set<string>;
   private queue: string[] = [];
   private visibleIds: string[] = [];
   // Unread candidates need no stat lookup until their body or quote is read.
   private revisions = new Map<string, FileRevision | undefined>();
+  private quoteRevisions = new Map<string, FileRevision | undefined>();
   private failed = new Set<string>();
   private searchLimit = 0;
   private token = 0;
@@ -75,7 +85,33 @@ export class Feed {
     if (!this.hits) return this.timeline.values();
     return [...this.timeline.values(), ...this.hits.values()];
   }
+  get verifiedSeeds(): VerifiedSeed[] {
+    const seeds: VerifiedSeed[] = [];
+    const seen = new Set<string>();
+    for (const row of this.timeline.values()) {
+      if (!('text' in row) || seen.has(row.id)) continue;
+      const rev = this.timelineRevisions.get(row.id);
+      if (rev) {
+        seen.add(row.id);
+        seeds.push({ id: row.id, quoteId: row.quote?.id, revision: rev });
+      }
+    }
+    if (this.hits) {
+      for (const row of this.hits.values()) {
+        if (!('text' in row) || seen.has(row.id)) continue;
+        const rev = this.revisions.get(row.id);
+        if (rev) {
+          seen.add(row.id);
+          seeds.push({ id: row.id, quoteId: row.quote?.id, revision: rev });
+        }
+      }
+    }
+    return seeds;
+  }
   get searching() { return this.searchMode; }
+  get filtered() { return this.searchMode; }
+  get hasQuery() { return this.query !== undefined; }
+  get scope(): ScopeName { return this.currentScope; }
   get searchErrorCount() { return this.searchMode ? this.failed.size : 0; }
   get session() { return this.token; }
   get more() {
@@ -226,44 +262,57 @@ export class Feed {
     }
   }
 
-  // Entering, replacing or leaving search invalidates the previous scan token
-  // synchronously so an in-flight batch can abort before it touches new
+  // Entering, replacing or leaving a filtered view invalidates the previous scan
+  // token synchronously so an in-flight batch can abort before it touches new
   // results. Candidates are listed before any state changes, so a failed
   // listing leaves the previous view intact and can be retried.
-  begin(raw: string): SearchBegin {
+  begin(raw: string, scope: ScopeName = 'all', likedIds?: ReadonlySet<string>): SearchBegin {
     const query = parseQuery(raw);
-    if (!query) {
+    const useFilter = scope === 'liked' || query !== null;
+    if (!useFilter) {
       this.token++;
+      this.currentScope = 'all';
       this.resetSearch();
-      return { token: this.token, searching: false };
+      return { token: this.token, searching: false, filtered: false, hasQuery: false };
     }
-    const ids = [...this.store.list()].sort();
+    const allIds = this.store.list();
+    const likedSet = scope === 'liked' ? new Set(likedIds ?? []) : undefined;
+    const ids = (likedSet ? allIds.filter(id => likedSet.has(id)) : [...allIds]).sort();
     this.token++;
+    this.currentScope = scope;
     this.searchMode = true;
-    this.query = query;
+    this.query = query ?? undefined;
+    this.likedIds = likedSet;
     this.hits = new Map();
     this.queue = ids;
     this.visibleIds = [];
     this.revisions = new Map(ids.map(id => [id, undefined]));
+    this.quoteRevisions = new Map();
     this.failed.clear();
     this.searchLimit = 0;
-    return { token: this.token, searching: true };
+    return { token: this.token, searching: true, filtered: true, hasQuery: query !== null };
   }
 
   private resetSearch() {
     this.searchMode = false;
     this.query = undefined;
+    this.likedIds = undefined;
     this.hits = undefined;
     this.queue = [];
     this.visibleIds = [];
     this.revisions.clear();
+    this.quoteRevisions.clear();
     this.failed.clear();
     this.searchLimit = 0;
   }
 
-  async search(raw: string, active = () => true) {
-    const result = this.begin(raw);
-    if (result.searching) await this.page(active, result.token);
+  async search(raw: string, active = () => true, scope: ScopeName = 'all', likedIds?: ReadonlySet<string>) {
+    const result = this.begin(raw, scope, likedIds);
+    if (result.filtered) await this.page(active, result.token);
+  }
+
+  private inScope(id: string) {
+    return this.currentScope === 'all' || (this.likedIds?.has(id) ?? false);
   }
 
   private rememberFile(id: string) {
@@ -272,10 +321,42 @@ export class Feed {
     if (file) this.revisions.set(id, revision(file));
   }
 
+  private rememberQuoteFile(id: string) {
+    if (this.quoteRevisions.get(id)) return;
+    const file = this.store.file(id);
+    this.quoteRevisions.set(id, file ? revision(file) : undefined);
+  }
+
+  async likesChanged(changedIds: ReadonlySet<string>, likedIds: ReadonlySet<string>, active = () => true) {
+    if (!this.searchMode || this.currentScope !== 'liked') return;
+    const token = this.token;
+    this.likedIds = new Set(likedIds);
+    if (!changedIds.size) return;
+    const hits = this.hits!;
+    for (const id of changedIds) {
+      if (this.likedIds.has(id)) {
+        const file = this.store.file(id);
+        if (file) {
+          this.revisions.set(id, undefined);
+          this.failed.delete(id);
+          if (hits.delete(id)) setSortedId(this.visibleIds, id, false);
+          setSortedId(this.queue, id, true);
+        }
+      } else {
+        this.revisions.delete(id);
+        this.failed.delete(id);
+        if (hits.delete(id)) setSortedId(this.visibleIds, id, false);
+        setSortedId(this.queue, id, false);
+      }
+    }
+    if (token !== this.token || !active()) return;
+    await this.fill(active);
+  }
+
   private async fill(active: () => boolean): Promise<string | undefined> {
     const token = this.token;
     const hits = this.hits!;
-    const query = this.query!;
+    const query = this.query;
     let first: string | undefined;
     let scanned = 0;
     while (this.queue.length && this.searchLimit > 0) {
@@ -285,18 +366,21 @@ export class Feed {
       const oldest = this.visibleIds[0];
       if (hits.size >= this.searchLimit && oldest && id < oldest) break;
       this.queue.pop();
+      if (!this.inScope(id)) continue;
       scanned++;
       try {
         this.rememberFile(id);
         const post = await this.store.readPost(id);
         if (token !== this.token || !active()) break;
+        if (!this.inScope(id)) continue;
         this.failed.delete(id);
-        if (!post || !matchesQuery(post.text, query)) continue;
+        if (!post || (query && !matchesQuery(post.text, query))) continue;
         const row: Row = { id, text: post.text };
         if (post.quoteId) {
-          this.rememberFile(post.quoteId);
+          this.rememberQuoteFile(post.quoteId);
           row.quote = await this.readQuote(post.quoteId);
           if (token !== this.token || !active()) break;
+          if (!this.inScope(id)) continue;
         }
         if (oldest && hits.size >= this.searchLimit) {
           hits.delete(oldest);
@@ -308,7 +392,7 @@ export class Feed {
         setSortedId(this.visibleIds, id, true);
       } catch {
         if (token !== this.token || !active()) break;
-        if (this.store.file(id)) this.failed.add(id);
+        if (this.inScope(id) && this.store.file(id)) this.failed.add(id);
       }
     }
     return first;
@@ -318,38 +402,52 @@ export class Feed {
     const token = this.token;
     const folders = new Set([...paths].filter(path => path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path)));
     const changed = new Set<string>();
+    const quoteChanged = new Set<string>();
     if (folders.size) {
       const listed = new Set(this.store.list());
       for (const id of this.revisions.keys()) if (!listed.has(id)) changed.add(id);
       for (const id of listed) {
+        if (!this.inScope(id)) continue;
         if (!this.revisions.has(id)) { changed.add(id); continue; }
         const previous = this.revisions.get(id);
         if (previous && inFolders(id, folders) && revisionChanged(previous, this.store.file(id))) changed.add(id);
       }
+      for (const [id, previous] of this.quoteRevisions) {
+        if (previous === undefined) {
+          if (listed.has(id)) quoteChanged.add(id);
+        } else if (!listed.has(id) || (inFolders(id, folders) && revisionChanged(previous, this.store.file(id)))) {
+          quoteChanged.add(id);
+        }
+      }
     }
-    for (const id of paths) if (isPostId(id)) changed.add(id);
-    if (!changed.size) return;
+    for (const id of paths) {
+      if (!isPostId(id)) continue;
+      quoteChanged.add(id);
+      if (this.inScope(id)) changed.add(id);
+    }
+    if (!changed.size && !quoteChanged.size) return;
 
     const hits = this.hits!;
     for (const id of changed) {
-      const file = this.store.file(id);
-      if (file) this.revisions.set(id, undefined);
+      const eligible = this.inScope(id) && !!this.store.file(id);
+      if (eligible) this.revisions.set(id, undefined);
       else this.revisions.delete(id);
       this.failed.delete(id);
       if (hits.delete(id)) setSortedId(this.visibleIds, id, false);
-      setSortedId(this.queue, id, !!file);
+      setSortedId(this.queue, id, eligible);
     }
 
     // Only direct dependants need new quote snapshots. Their own bodies still match.
     for (const [id, row] of hits) {
-      if ('text' in row && row.quote && changed.has(row.quote.id)) {
-        this.rememberFile(row.quote.id);
+      if ('text' in row && row.quote && (changed.has(row.quote.id) || quoteChanged.has(row.quote.id))) {
+        this.quoteRevisions.delete(row.quote.id);
+        this.rememberQuoteFile(row.quote.id);
         const quote = await this.readQuote(row.quote.id);
         if (token !== this.token || !active()) return;
         hits.set(id, { ...row, quote });
       }
     }
-    await this.fill(active);
+    if (changed.size) await this.fill(active);
   }
 }
 

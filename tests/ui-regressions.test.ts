@@ -2,9 +2,14 @@ import type { TFile, WorkspaceLeaf } from 'obsidian';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DeleteModal } from '../src/delete-modal';
 import { language } from '../src/i18n';
+import { LikesStore } from '../src/likes-store';
+import { NoteIndex } from '../src/note-suggest';
 import { PostError, type PostStore } from '../src/post-store';
 import { postPath, ROOT, type Post } from '../src/post';
+import { QuickCaptureModal } from '../src/quick-capture-modal';
+import { RecordIndex } from '../src/record-index';
 import { TimelineView } from '../src/timeline-view';
+import { ComposerSession } from '../src/composer-session';
 import { Notice, Scope, TFile as MockTFile } from './obsidian';
 import { TestElement } from './ui-fixture';
 
@@ -112,8 +117,22 @@ it('dismisses the delete dialog when the final preflight finds an invalid post',
 
 async function timeline(size: number) {
   const keys = Array.from({length: size}, (_, i) => key(start + i));
-  const store = { list: () => keys, file: () => ({ stat: { mtime: 1, size: 1 } }), readPost: vi.fn(async (id: string) => ({ text: id })) };
-  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang);
+  const files = new Map(keys.map(id => [id, Object.assign(new MockTFile(postPath(id)), { stat: { ctime: 1, mtime: 1, size: 1 } })]));
+  const store = { list: () => keys, file: (id: string) => files.get(id) ?? null, readPost: vi.fn(async (id: string) => ({ text: id })) };
+  const idleIndex = {
+    failedCount: 0,
+    countsReady: true,
+    snapshot: { revision: 0, verifiedIds: new Set<string>(), sourcesByTarget: new Map(), pendingOrFailedIds: new Set<string>(), listingComplete: true, hasUnknownIdentity: false, failedCount: 0, listingFailed: false, countsReady: true },
+    quoteCount: () => 0,
+    subscribe: () => () => {},
+    start: () => {},
+    stop: () => {},
+    retry: () => {},
+    notifyPublished: () => {},
+    notifyChange: () => {},
+    notifyMetadataResolved: () => {},
+  } as unknown as RecordIndex;
+  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang, { recordIndex: idleIndex });
   await view.onOpen();
   const root = view.contentEl as unknown as TestElement;
   const readyKey = keys.at(-1)!;
@@ -203,12 +222,12 @@ it('cancels a pending debounce when a filter is applied immediately (P1)', async
   const { view } = await timeline(2);
   const v = view as unknown as {
     searchInput: TestElement; searchTimer?: number;
-    scheduleSearch: (immediate: boolean) => void; applySearch: (value: string) => void;
+    scheduleSearch: (immediate: boolean) => void; applyFilter: (scope: 'all' | 'liked', value: string) => void;
   };
   v.searchInput.value = 'alpha';
   v.scheduleSearch(false);
   expect(v.searchTimer).toBeDefined();
-  v.applySearch('');
+  v.applyFilter('all', '');
   expect(v.searchTimer).toBeUndefined();
 });
 
@@ -221,22 +240,17 @@ it('recovers a missing quote preview when the target returns (P2)', async () => 
   };
   const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang);
   await view.onOpen();
-  const v = view as unknown as {
-    quoting?: { id: string; text: string; missing?: boolean };
-    startQuote: (post: { id: string; text: string }) => void;
-    quoteChanged: (path: string, moved: boolean) => void;
-  };
-  v.startQuote({ id: a, text: '原想法' });
-  v.quoteChanged(postPath(a), true);
-  expect(v.quoting?.missing).toBe(true);
-  v.quoteChanged(postPath(a), false);
-  await vi.waitFor(() => expect(v.quoting?.missing).toBe(false));
+  view['startQuote']({ id: a, text: '原想法' });
+  view['session'].quoteTargetChanged(postPath(a), true);
+  expect(view['session'].snapshot.quote?.status).toBe('missing');
+  view['session'].quoteTargetChanged(postPath(a), false);
+  await vi.waitFor(() => expect(view['session'].snapshot.quote?.status).toBe('ok'));
 });
 
 it('discards a queued timeline page when a search starts before it runs', async () => {
   const { view, older } = await timeline(160);
   older.click();
-  view['applySearch']('00000000');
+  view['applyFilter']('all', '00000000');
   await view['serial'];
   expect(view['feed'].rows.size).toBe(50);
   expect(view['feed'].more).toBe(true);
@@ -261,7 +275,7 @@ it('clears a recovered vault error and preserves a separate search error', async
 
   list.mockImplementationOnce(() => { throw new Error('Search unavailable'); });
   view['searchInput'].value = 'test';
-  view['applySearch']('test');
+  view['applyFilter']('all', 'test');
   view['change'](ROOT, null);
   await view['serial'];
   expect(view['status'].textContent).toBe(lang.t.loadError);
@@ -269,31 +283,32 @@ it('clears a recovered vault error and preserves a separate search error', async
 });
 
 it('keeps the same pending draft when quote actions are attempted while publishing', async () => {
-  const { view, store, keys } = await timeline(2);
+  const { view, store, keys, root } = await timeline(2);
   const write = deferred<void>();
   const publish = vi.fn<(post: Post) => Promise<void>>().mockResolvedValue(undefined)
     .mockImplementationOnce(() => write.promise);
   Object.assign(store, { publish });
   const original = { id: keys[0]!, text: 'first' };
   view['startQuote'](original);
-  view['input'].value = 'reply';
+  view['composer'].input.value = 'reply';
+  view['session'].setText('reply', 'test');
 
-  const publishing = view['publish']();
+  const publishing = view['composer'].submit();
   const firstDraft = publish.mock.calls[0]![0];
-  const cancel = view['quoteBarCancel'] as unknown as TestElement;
+  const cancel = root.find(el => el.cls.includes('murmline-quote-cancel'))!;
   expect(cancel.disabled).toBe(true);
   cancel.click();
-  view['cancelQuote']();
+  view['session'].clearQuote();
   view['startQuote']({ id: keys[1]!, text: 'second' });
-  expect(view['quoting']).toEqual(original);
+  expect(view['session'].snapshot.quote?.id).toBe(original.id);
   write.reject(new Error('Lost acknowledgement'));
   await publishing;
 
   expect(cancel.disabled).toBe(false);
-  expect(view['pending']).toBe(firstDraft);
-  await view['publish']();
-  expect(publish.mock.calls[1]![0]).toBe(firstDraft);
-  expect(firstDraft.quoteId).toBe(original.id);
+  expect(view['session'].snapshot.pendingId).toBe(firstDraft.id);
+  await view['composer'].submit();
+  expect(publish.mock.calls[1]![0].id).toBe(firstDraft.id);
+  expect(publish.mock.calls[1]![0].quoteId).toBe(original.id);
   await view['serial'];
 });
 
@@ -304,23 +319,23 @@ it('keeps the newest draft preview through out-of-order reads, invalid markers a
   view['startQuote']({ id, text: 'original' });
   const slow = deferred<{ text: string }>();
   store.readPost.mockImplementationOnce(() => slow.promise).mockResolvedValueOnce({ text: 'latest' });
-  view['quoteChanged'](postPath(id), false);
-  view['quoteChanged'](postPath(id), false);
-  await vi.waitFor(() => expect(view['quoting']?.text).toBe('latest'));
+  view['session'].quoteTargetChanged(postPath(id), false);
+  view['session'].quoteTargetChanged(postPath(id), false);
+  await vi.waitFor(() => expect(view['session'].snapshot.quote?.text).toBe('latest'));
   slow.resolve({ text: 'older' });
   await slow.promise;
-  expect(view['quoting']?.text).toBe('latest');
+  expect(view['session'].snapshot.quote?.text).toBe('latest');
 
   store.readPost.mockRejectedValueOnce(new PostError('invalid', postPath(id)));
-  view['quoteChanged'](postPath(id), false);
-  await vi.waitFor(() => expect(view['quoting']?.missing).toBe(true));
+  view['session'].quoteTargetChanged(postPath(id), false);
+  await vi.waitFor(() => expect(view['session'].snapshot.quote?.status).toBe('missing'));
   const moved = deferred<{ text: string }>();
   store.readPost.mockImplementationOnce(() => moved.promise);
-  view['quoteChanged'](postPath(id), false);
-  view['quoteChanged'](postPath(id), true);
+  view['session'].quoteTargetChanged(postPath(id), false);
+  view['session'].quoteTargetChanged(postPath(id), true);
   moved.resolve({ text: 'restored too late' });
   await moved.promise;
-  expect(view['quoting']?.missing).toBe(true);
+  expect(view['session'].snapshot.quote?.status).toBe('missing');
 });
 
 it('stacks quote preview label and text inside a dedicated body wrapper', async () => {
@@ -340,13 +355,13 @@ it('hides the earlier button while initial search is loading and preserves searc
   store.readPost.mockImplementationOnce(() => gate.promise);
   const v = view as unknown as {
     searchInput: TestElement;
-    applySearch: (value: string) => void;
+    applyFilter: (scope: 'all' | 'liked', value: string) => void;
     olderAction: (keyboard: boolean) => void;
     pageError: string;
     render: () => void;
   };
   v.searchInput.value = '00000000';
-  v.applySearch('00000000');
+  v.applyFilter('all', '00000000');
   expect(older.hidden).toBe(true);
   older.click();
   gate.resolve({ text: '00000000' });
@@ -363,7 +378,7 @@ it('hides the earlier button while initial search is loading and preserves searc
 
   // When a search has 0 results and a page error, do not show the contradictory "No matching thoughts." status.
   v.searchInput.value = 'absent';
-  v.applySearch('absent');
+  v.applyFilter('all', 'absent');
   await view['serial'];
   expect(view['feed'].rows.size).toBe(0);
   const searchStatus = root.find(el => el.cls === 'murmline-search-status')!;
@@ -376,7 +391,7 @@ it('hides the earlier button while initial search is loading and preserves searc
   const list = vi.spyOn(store, 'list');
   list.mockImplementationOnce(() => { throw new Error('Unavailable'); });
   v.searchInput.value = '00000000';
-  v.applySearch('00000000');
+  v.applyFilter('all', '00000000');
   expect(view['feed'].searching).toBe(true);
   expect(view['feed'].rows.size).toBe(0);
   v.olderAction(false);
@@ -393,7 +408,7 @@ it('hides the earlier button when search starts during timeline paging', async (
   expect(older.hidden).toBe(false);
 
   view['searchInput'].value = '00000000';
-  view['applySearch']('00000000');
+  view['applyFilter']('all', '00000000');
   const hiddenDuringPaging = older.hidden;
   gate.resolve({ text: '00000000' });
   await view['serial'];
@@ -408,7 +423,7 @@ it('immediately restores a complete timeline when clearing a paginating search',
   older.click(1);
   await view['serial'];
   view['searchInput'].value = '00000000';
-  view['applySearch']('00000000');
+  view['applyFilter']('all', '00000000');
   await view['serial'];
   const read = deferred<{ text: string }>();
   store.readPost.mockClear();
@@ -434,7 +449,7 @@ it('keeps a newer page pending when paging from the timeline again after a searc
   older.click(1);
   await vi.waitFor(() => expect(store.readPost).toHaveBeenCalledTimes(51));
   view['searchInput'].value = '00000000';
-  view['applySearch']('00000000');
+  view['applyFilter']('all', '00000000');
   (view['searchClear'] as unknown as TestElement).click();
   const state = { status: view['status'].textContent, hidden: older.hidden, label: older.textContent };
   older.click(1);
@@ -493,11 +508,11 @@ it('refreshes quote card timestamps when the clock changes, toggles tags case-in
   expect(view['searchInput'].value).toBe('');
 
   // Clear stuck composing state on focusout.
-  const events = (view as unknown as { domEvents: Array<{ type: string; handler: () => void }> }).domEvents;
-  events.find(e => e.type === 'compositionstart')?.handler();
-  expect(view['composing']).toBe(true);
-  events.find(e => e.type === 'focusout')?.handler();
-  expect(view['composing']).toBe(false);
+  const composerEl = root.find(el => el.cls === 'murmline-composer')!;
+  composerEl.dispatch('compositionstart');
+  expect(view['composer'].isComposing).toBe(true);
+  composerEl.dispatch('focusout');
+  expect(view['composer'].isComposing).toBe(false);
 
   // Repeated reveal cancels the previous highlight timer instead of leaking/racing.
   const cleared: number[] = [];
@@ -553,7 +568,7 @@ it('completes tags across composer and search with keyboard, IME, and cache inva
   await vi.waitFor(() => expect(root.find(el => el.dataset.id === keys[54])).toBeDefined());
 
   const composer = root.find(el => el.cls === 'murmline-composer')!;
-  const input = view['input'] as unknown as TestElement;
+  const input = view['composer'].input as unknown as TestElement;
   const suggest = composer.find(el => el.cls === 'murmline-suggest')!;
 
   // Typing '#' opens ranked suggestions; valid unread posts appear after lazy validation, invalid ones (#ghost) never do.
@@ -572,7 +587,7 @@ it('completes tags across composer and search with keyboard, IME, and cache inva
   input.dispatch('keydown', { key: 'Enter' });
   expect(input.value).toBe('今晚 #读书/摘录 ');
   expect(suggest.hidden).toBe(true);
-  expect(view['counter'].textContent).toBe('10 / 140');
+  expect(composer.find(el => el.cls === 'murmline-count')?.textContent).toBe('10 / 140');
 
   // Deleting '#' hides the popover; unmatched prefix also hides it.
   input.value = '今晚 ';
@@ -586,8 +601,7 @@ it('completes tags across composer and search with keyboard, IME, and cache inva
   input.value = '#';
   input.dispatch('input');
   expect(suggest.hidden).toBe(false);
-  const events = (view as unknown as { domEvents: Array<{ type: string; handler: () => void }> }).domEvents;
-  events.find(e => e.type === 'compositionstart')?.handler();
+  composer.dispatch('compositionstart');
   expect(suggest.hidden).toBe(true);
   input.value = '#夜';
   input.dispatch('input');
@@ -597,8 +611,8 @@ it('completes tags across composer and search with keyboard, IME, and cache inva
 
   // Publish new tag #夜跑 and verify immediate availability in both composer and search.
   input.value = '去跑步 #夜跑';
-  events.find(e => e.type === 'compositionend')?.handler();
-  await view['publish']();
+  composer.dispatch('compositionend');
+  await view['composer'].submit();
   await view['serial'];
   input.value = '#夜';
   input.dispatch('input');
@@ -681,7 +695,8 @@ it('completes tags across composer and search with keyboard, IME, and cache inva
   const gate = deferred<{ text: string }>();
   store.readPost.mockImplementationOnce(() => gate.promise);
   input.value = '夜深 #晚安';
-  await view['publish']();
+  view['session'].setText('夜深 #晚安', 'test');
+  await view['composer'].submit();
   input.focus();
   input.value = '#晚';
   input.dispatch('input');
@@ -803,4 +818,149 @@ it('renders header search bar and day-scoped timeline rail state classes', async
   expect(entry1.classList.contains('is-day-end')).toBe(true);
   expect(entry1.classList.contains('has-quote')).toBe(true);
   expect(entry1.find(el => el.cls === 'murmline-content')?.find(el => el.cls.includes('murmline-quote'))).toBeDefined();
+});
+
+it('updates heart and quote count on cached rows, manages focus on unlike, and shows publish visibility notices', async () => {
+  Notice.history = [];
+  const a = key(start);
+  const b = key(start + 1);
+  const c = key(start + 2);
+  const files = new Map<string, MockTFile>([
+    [a, Object.assign(new MockTFile(postPath(a)), { stat: { ctime: 1, mtime: 1, size: 1 } })],
+    [b, Object.assign(new MockTFile(postPath(b)), { stat: { ctime: 1, mtime: 1, size: 1 } })],
+    [c, Object.assign(new MockTFile(postPath(c)), { stat: { ctime: 1, mtime: 1, size: 1 } })],
+  ]);
+  const posts = new Map<string, { text: string; quoteId?: string }>([
+    [a, { text: 'origin' }],
+    [b, { text: 'reply 1', quoteId: a }],
+    [c, { text: 'reply 2', quoteId: a }],
+  ]);
+  const store = {
+    list: () => [...files.keys()],
+    listWithUnknown: () => ({ ids: [...files.keys()], unknownFiles: [] }),
+    file: (id: string) => files.get(id) ?? null,
+    idAt: (file: MockTFile) => [...files.entries()].find(([, f]) => f === file)?.[0] ?? null,
+    hasKnownStamp: () => true,
+    readPost: vi.fn(async (id: string) => posts.get(id) ?? null),
+    publish: vi.fn(async (post: Post, onAttempt?: (id: string) => void) => {
+      onAttempt?.(post.id);
+      files.set(post.id, Object.assign(new MockTFile(postPath(post.id)), { stat: { ctime: 1, mtime: 1, size: 1 } }));
+      posts.set(post.id, { text: post.text, quoteId: post.quoteId });
+    }),
+  };
+  let disk: unknown = { version: 1, likedIds: [a, b] };
+  const likes = new LikesStore({
+    loadData: async () => disk,
+    saveData: async data => { disk = data; },
+    hasFile: id => files.has(id),
+  });
+  const recordIndex = new RecordIndex(store as unknown as PostStore);
+  const view = new TimelineView({} as WorkspaceLeaf, store as unknown as PostStore, lang, { likes, recordIndex });
+  await view.onOpen();
+  const root = view.contentEl as unknown as TestElement;
+
+  // Wait for quote counts to finish on the already-rendered cached rows.
+  await vi.waitFor(() => {
+    const entryA = root.find(el => el.dataset.id === a);
+    expect(entryA?.find(el => el.cls === 'murmline-quote-count')?.textContent).toBe('2');
+  });
+
+  // Switch to Likes scope, verify focus moves to neighbor heart on unlike, then nav button when empty.
+  const navBtns = root.find(el => el.cls === 'murmline-nav')!.children;
+  const likedNav = navBtns[1]!;
+  likedNav.click();
+  await vi.waitFor(() => expect(view['feed'].rows.size).toBe(2));
+
+  const likeBtnB = root.find(el => el.dataset.id === b)!.find(el => el.cls.includes('murmline-like-btn'))!;
+  likeBtnB.focus();
+  likeBtnB.click();
+  await vi.waitFor(() => expect(view['feed'].rows.size).toBe(1));
+  const likeBtnA = root.find(el => el.dataset.id === a)!.find(el => el.cls.includes('murmline-like-btn'))!;
+  expect(root.ownerDocument.activeElement).toBe(likeBtnA);
+
+  // Publishing from Likes scope notifies user that post can be viewed in All.
+  const input = view['composer'].input as unknown as TestElement;
+  input.value = 'new thought from likes';
+  view['session'].setText('new thought from likes', 'test');
+  await view['composer'].submit();
+  expect(Notice.history).toContain(lang.t.publishedInAll);
+
+  // Unliking last liked item focuses active nav button and shows empty state.
+  likeBtnA.focus();
+  likeBtnA.click();
+  await vi.waitFor(() => expect(view['feed'].rows.size).toBe(0));
+  expect(root.ownerDocument.activeElement).toBe(likedNav);
+  expect(view['status'].textContent).toBe(lang.t.likesEmpty);
+
+  await view.onClose();
+});
+
+it('supports QuickCaptureModal with layered Escape and shared draft sync', async () => {
+  Notice.history = [];
+  const viewStub = new TimelineView({} as WorkspaceLeaf, {
+    list: () => [],
+    file: () => null,
+    readPost: async () => null,
+  } as unknown as PostStore, lang);
+  const app = viewStub.app;
+  const noteFile = new MockTFile('旅行/海边笔记.md') as unknown as TFile;
+  noteFile.stat = { ctime: 1, mtime: 500, size: 10 };
+  app.vault.getMarkdownFiles = () => [noteFile];
+  app.vault.getAbstractFileByPath = (p: string) => (p === noteFile.path ? noteFile : null);
+  app.metadataCache.getFirstLinkpathDest = (link: string) => (link === '海边笔记' || link === '旅行/海边笔记' ? noteFile : null);
+
+  const published: Post[] = [];
+  const store = {
+    list: () => [],
+    file: () => null,
+    readPost: async () => null,
+    publish: vi.fn(async (post: Post, onAttempt?: (id: string) => void) => {
+      onAttempt?.(post.id);
+      published.push(post);
+    }),
+  };
+  const session = new ComposerSession({
+    app: app as unknown as import('obsidian').App,
+    store: store as unknown as PostStore,
+    messages: lang.t,
+    storage: { load: () => null, save: () => {} },
+  });
+  const noteIndex = new NoteIndex(app as unknown as import('obsidian').App);
+  const onClosed = vi.fn();
+  const modal = new QuickCaptureModal({
+    app: app as unknown as import('obsidian').App,
+    store: store as unknown as PostStore,
+    lang,
+    session,
+    noteIndex,
+    onClosed,
+  });
+  modal.open();
+
+  const modalRoot = modal.contentEl as unknown as TestElement;
+  const input = modalRoot.find(el => el.attributes.get('placeholder') === lang.t.placeholder)!;
+  const suggest = modalRoot.find(el => el.cls === 'murmline-suggest')!;
+
+  input.focus();
+  input.value = '读到 [[海';
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+
+  // First Escape closes suggest without closing modal.
+  const escHandler = (modal.scope as unknown as Scope).handlers.find(h => h.key === 'Escape')!.callback;
+  escHandler({ target: input, isComposing: false, stopPropagation() {} });
+  expect(suggest.hidden).toBe(true);
+  expect(onClosed).not.toHaveBeenCalled();
+
+  // Trigger again and select with Enter -> inserts wikilink, then publish closes modal with Notice.
+  input.dispatch('input');
+  expect(suggest.hidden).toBe(false);
+  input.dispatch('keydown', { key: 'Enter' });
+  expect(input.value).toBe('读到 [[海边笔记]]');
+
+  const modEnter = (modal.scope as unknown as Scope).handlers.find(h => h.key === 'Enter')!.callback;
+  modEnter({ target: input, isComposing: false, stopPropagation() {} });
+  await vi.waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
+  expect(published).toHaveLength(1);
+  expect(Notice.history).toContain(lang.t.publishedNotice);
 });

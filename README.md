@@ -12,21 +12,23 @@ Keep a private timeline inside Obsidian. Write up to 140 characters at a time, a
 
 ## Write a thought
 
-Select the feather icon in the ribbon, or open the command palette and choose **Murmline: Capture a thought**. You can assign this command a shortcut in **Settings → Hotkeys**.
+Select the feather icon in the ribbon, or open the command palette and choose **Murmline: Capture a thought** to open the timeline. To jot something down without leaving your current note or opening the timeline, run **Murmline: Quick capture**. You can assign hotkeys to either command in **Settings → Hotkeys**.
 
 Write in the box and choose **Post**. On a keyboard, use **⌘ Enter** on Mac or **Ctrl Enter** on Windows and Linux. Enter alone starts a new line. Spaces and line breaks count toward 140, and a combined emoji such as 👨‍👩‍👧‍👦 counts as one character. If you paste more than 140 characters, you can shorten the text in place.
 
-After posting, the box is ready for your next thought. An unfinished draft stays in its tab while you work elsewhere. Post it before closing the tab or restarting Obsidian.
+After posting in the timeline, the box is ready for your next thought; Quick capture closes and returns to your active note. Both entrances share one local draft per vault (including any quote target), automatically saved and restored if you close the modal, close the tab, or restart Obsidian.
 
 ## Revisit or delete
 
 Scroll back through your timeline and choose **Load earlier thoughts** for the next 50 entries. Times and day headings follow your device’s time zone. To remove one thought, open its **More (⋯)** menu, choose **Delete**, review the text, and confirm. Murmline follows your vault’s file deletion preference.
 
-## Quote, copy, and search
+## Like, quote, copy, and search
 
-To respond to an earlier thought, open its **More (⋯)** menu and choose **Quote**. Write a new thought; the original stays the same and your reply shows a single-level quote card beneath it. The same menu can copy the plain text, copy a note link that follows your Obsidian link format, or open the source file in a new tab.
+Below each thought you can click the heart icon to save it to **Likes**, or switch between **All** and **Likes** below the composer. Likes are stored in the plugin’s data file without modifying your thought notes.
 
-Type in the search box to filter the whole `Murmline/` folder by keyword, or click a `#tag` in any thought to filter by it. Typing `#` in either the composer or search box suggests existing tags from your `Murmline/` folder. Tags such as `#reading/notes` are clickable, and searching `#reading` also finds `#reading/notes`. Results keep the timeline layout and load 50 at a time. `http(s)://` links and `[[note links]]` in thoughts are also clickable without affecting text selection.
+To respond to an earlier thought, click the quote arrow beneath it. When other thoughts directly quote a record, the direct quote count appears beside the arrow. Write a new thought; the original stays the same and your reply shows a single-level quote card beneath it. Open a thought’s **More (⋯)** menu to copy the plain text, copy a note link that follows your Obsidian link format, open the source file in a new tab, or delete it.
+
+Type in the search box to filter the whole `Murmline/` folder (or your **Likes**) by keyword, or click a `#tag` in any thought to filter by it. Typing `#` in either composer or the search box suggests existing tags, and typing `[[` in either composer suggests existing Markdown notes in your vault (showing folder paths to distinguish duplicate names). Tags such as `#reading/notes` are clickable, and searching `#reading` also finds `#reading/notes`. Results keep the timeline layout and load 50 at a time. `http(s)://` links and `[[note links]]` in thoughts are also clickable without affecting text selection.
 
 ## Your data and language
 

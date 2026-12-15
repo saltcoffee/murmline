@@ -2,7 +2,20 @@
 // button clears focus so a test cannot pass by focusing a detached control.
 export class TestDocument {
   activeElement: TestElement | null = null;
+  hidden = false;
   defaultView = { setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {} };
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+  addEventListener(type: string, handler: (event: unknown) => void) {
+    let set = this.listeners.get(type);
+    if (!set) { set = new Set(); this.listeners.set(type, set); }
+    set.add(handler);
+  }
+  removeEventListener(type: string, handler: (event: unknown) => void) {
+    this.listeners.get(type)?.delete(handler);
+  }
+  dispatch(type: string, event: Record<string, unknown> = {}) {
+    for (const fn of this.listeners.get(type) ?? []) fn(event);
+  }
 }
 type Options = { cls?: string; text?: string; attr?: Record<string, string> };
 export class TestElement {
@@ -100,7 +113,10 @@ export class TestElement {
   empty() { this.children = []; this.textContent = ''; }
   setText(value: string) { this.textContent = value; }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+  getAttribute(key: string) { return this.attributes.get(key) ?? null; }
   removeAttribute(key: string) { this.attributes.delete(key); }
+  readOnly = false;
+  isConnected = true;
   getBoundingClientRect() { return { top: 0, bottom: 20 }; }
   get firstElementChild(): TestElement | null { return this.children[0] ?? null; }
   get nextElementSibling(): TestElement | null {

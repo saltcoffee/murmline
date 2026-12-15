@@ -383,3 +383,60 @@ it('detects same-size folder edits to a scanned miss and to a visible quote targ
   expect(feed.rows.get(id(1))).toHaveProperty('quote.text', 'find');
   expect(source.readPost.mock.calls.every(([key]) => key === id(0))).toBe(true);
 });
+
+it('filters liked scope with backfill on unlike and keeps unliked quote targets out of liked results (A11-02)', async () => {
+  const entries = Array.from({ length: 60 }, (_, i) => ({
+    id: id(i),
+    text: 'post ' + i,
+    quoteId: i === 59 ? id(0) : undefined, // id(59) quotes unliked id(0)
+  }));
+  const { feed, texts, source } = searchFixture(entries);
+  const liked = new Set(entries.slice(5).map(e => e.id)); // 55 liked (5..59), id(0) is NOT liked
+  await feed.search('', () => true, 'liked', liked);
+
+  expect(feed.scope).toBe('liked');
+  expect(feed.hasQuery).toBe(false);
+  expect(feed.rows.size).toBe(50);
+  expect(feed.more).toBe(true);
+  expect(feed.rows.has(id(0))).toBe(false);
+
+  // Editing unliked quote target refreshes the quote card without adding id(0) to liked rows.
+  texts.set(id(0), 'updated origin');
+  source.file(id(0))!.stat.mtime++;
+  await feed.changed(new Set([id(0)]));
+  expect(feed.rows.has(id(0))).toBe(false);
+  expect(feed.rows.get(id(59))).toHaveProperty('quote.text', 'updated origin');
+
+  // Unlike one item on page 1 -> backfills to 50, page 2 has remaining 4 with no duplicates.
+  liked.delete(id(58));
+  await feed.likesChanged(new Set([id(58)]), liked);
+  expect(feed.rows.size).toBe(50);
+  expect(feed.rows.has(id(58))).toBe(false);
+  expect(feed.rows.has(id(9))).toBe(true);
+
+  await feed.page();
+  expect(feed.rows.size).toBe(54);
+  expect(feed.more).toBe(false);
+});
+
+it('intersects liked scope with search query and preserves main timeline on return', async () => {
+  const { feed } = searchFixture([
+    { id: id(0), text: 'walk #travel' },
+    { id: id(1), text: 'tea #daily' },
+    { id: id(2), text: 'sea #travel' },
+  ]);
+  await feed.page();
+  expect(feed.rows.size).toBe(3);
+
+  const liked = new Set([id(1), id(2)]);
+  await feed.search('#travel', () => true, 'liked', liked);
+  expect([...feed.rows.keys()]).toEqual([id(2)]);
+
+  await feed.search('', () => true, 'liked', liked);
+  expect([...feed.rows.keys()].sort()).toEqual([id(1), id(2)]);
+
+  await feed.search('', () => true, 'all');
+  expect(feed.scope).toBe('all');
+  expect(feed.filtered).toBe(false);
+  expect(feed.rows.size).toBe(3);
+});
