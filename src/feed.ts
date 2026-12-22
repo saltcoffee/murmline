@@ -19,15 +19,110 @@ type Store = Pick<PostStore, 'list' | 'readPost' | 'file'>;
 export type FileRevision = { file: TFile; ctime: number; mtime: number; size: number };
 export type VerifiedSeed = { id: string; quoteId?: string; revision: FileRevision };
 
-function revision(file: TFile): FileRevision {
+export function fileRevisionOf(file: TFile): FileRevision {
   const { ctime, mtime, size } = file.stat;
   return { file, ctime, mtime, size };
 }
 
-function revisionChanged(previous: FileRevision, file: TFile | null) {
+export function fileRevisionChanged(previous: FileRevision, file: TFile | null) {
   return previous.file !== file || file.stat.ctime !== previous.ctime ||
     file.stat.mtime !== previous.mtime || file.stat.size !== previous.size;
 }
+
+// Only the direct target is read here: a record that itself quotes something
+// else is shown as plain text, so cards never nest or recurse. A record that
+// lost its valid marker is unavailable, not a retryable read failure.
+export async function readQuoteSnapshot(
+  store: Pick<PostStore, 'readPost' | 'file'>,
+  id: string,
+): Promise<QuoteSnapshot> {
+  try {
+    const post = await store.readPost(id);
+    return post ? { id, status: 'ok', text: post.text } : { id, status: 'missing' };
+  } catch (error) {
+    if (error instanceof PostError && error.reason === 'invalid') return { id, status: 'missing' };
+    return store.file(id) ? { id, status: 'error', error } : { id, status: 'missing' };
+  }
+}
+
+export type VerifiedRowRead = {
+  row: Row | null;
+  fileRevision?: FileRevision;
+  quoteRevision?: FileRevision;
+  stale?: boolean;
+};
+
+export async function readPostRowDetailed(
+  store: Pick<PostStore, 'readPost' | 'file'>,
+  id: string,
+  options?: { treatInvalidAsMissing?: boolean },
+): Promise<VerifiedRowRead> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const file = store.file(id);
+    if (!file) return { row: null };
+    const fileRev = fileRevisionOf(file);
+    try {
+      const post = await store.readPost(id);
+      const latestFile = store.file(id);
+      if (latestFile && fileRevisionChanged(fileRev, latestFile)) continue;
+      if (!post) return { row: null, fileRevision: fileRev };
+      const row: Row = { id, text: post.text };
+      let quoteRev: FileRevision | undefined;
+      if (post.quoteId) {
+        const qResult = await readQuoteVerified(store, post.quoteId);
+        if (qResult.stale) continue;
+        row.quote = qResult.quote;
+        quoteRev = qResult.revision;
+      }
+      const afterFile = store.file(id);
+      if (afterFile && fileRevisionChanged(fileRev, afterFile)) continue;
+      return { row, fileRevision: fileRev, quoteRevision: quoteRev };
+    } catch (error) {
+      const latestFile = store.file(id);
+      if (latestFile && fileRevisionChanged(fileRev, latestFile)) continue;
+      if (options?.treatInvalidAsMissing && error instanceof PostError && error.reason === 'invalid') {
+        return { row: null, fileRevision: fileRev };
+      }
+      return { row: latestFile ? { id, error } : null, fileRevision: fileRev };
+    }
+  }
+  return { row: store.file(id) ? { id, error: new Error('File changed during read') } : null, stale: true };
+}
+
+async function readQuoteVerified(
+  store: Pick<PostStore, 'readPost' | 'file'>,
+  id: string,
+): Promise<{ quote: QuoteSnapshot; revision?: FileRevision; stale?: boolean }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const qFile = store.file(id);
+    const qRev = qFile ? fileRevisionOf(qFile) : undefined;
+    const quote = await readQuoteSnapshot(store, id);
+    const afterQFile = store.file(id);
+    const changed = qRev ? fileRevisionChanged(qRev, afterQFile) : !!afterQFile;
+    if (!changed) return { quote, revision: qRev };
+  }
+  return { quote: { id, status: 'error', error: new Error('Quote changed during read') }, stale: true };
+}
+
+export async function readPostRow(
+  store: Pick<PostStore, 'readPost' | 'file'>,
+  id: string,
+  options?: { treatInvalidAsMissing?: boolean },
+): Promise<Row | null> {
+  try {
+    const post = await store.readPost(id);
+    if (!post) return null;
+    const row: Row = { id, text: post.text };
+    if (post.quoteId) row.quote = await readQuoteSnapshot(store, post.quoteId);
+    return row;
+  } catch (error) {
+    if (options?.treatInvalidAsMissing && error instanceof PostError && error.reason === 'invalid') return null;
+    return store.file(id) ? { id, error } : null;
+  }
+}
+
+const revision = fileRevisionOf;
+const revisionChanged = fileRevisionChanged;
 
 function inFolders(id: string, folders: Set<string>) {
   if (folders.has(ROOT)) return true;
@@ -119,32 +214,16 @@ export class Feed {
   }
 
   private async readRow(id: string): Promise<Row | null> {
-    try {
-      this.rememberTimelineFile(id);
-      const post = await this.store.readPost(id);
-      if (!post) return null;
-      const row: Row = { id, text: post.text };
-      if (post.quoteId) {
-        if (!this.timelineRevisions.has(post.quoteId)) this.rememberTimelineFile(post.quoteId);
-        row.quote = await this.readQuote(post.quoteId);
-      }
-      return row;
-    } catch (error) {
-      return this.store.file(id) ? { id, error } : null;
+    this.rememberTimelineFile(id);
+    const row = await readPostRow(this.store, id);
+    if (row && 'text' in row && row.quote && !this.timelineRevisions.has(row.quote.id)) {
+      this.rememberTimelineFile(row.quote.id);
     }
+    return row;
   }
 
-  // Only the direct target is read here: a record that itself quotes something
-  // else is shown as plain text, so cards never nest or recurse. A record that
-  // lost its valid marker is unavailable, not a retryable read failure.
-  private async readQuote(id: string): Promise<QuoteSnapshot> {
-    try {
-      const post = await this.store.readPost(id);
-      return post ? { id, status: 'ok', text: post.text } : { id, status: 'missing' };
-    } catch (error) {
-      if (error instanceof PostError && error.reason === 'invalid') return { id, status: 'missing' };
-      return this.store.file(id) ? { id, status: 'error', error } : { id, status: 'missing' };
-    }
+  private readQuote(id: string): Promise<QuoteSnapshot> {
+    return readQuoteSnapshot(this.store, id);
   }
 
   private rememberTimelineFile(id: string) {
@@ -291,6 +370,12 @@ export class Feed {
     this.failed.clear();
     this.searchLimit = 0;
     return { token: this.token, searching: true, filtered: true, hasQuery: query !== null };
+  }
+
+  endSearch() {
+    this.token++;
+    this.currentScope = 'all';
+    this.resetSearch();
   }
 
   private resetSearch() {

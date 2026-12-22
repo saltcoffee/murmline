@@ -91,7 +91,7 @@ export default class Murmline extends Plugin {
       }
       const vault = this.app.vault;
       this.registerEvent(vault.on('create', file => this.dispatchFile(file, file.path)));
-      this.registerEvent(vault.on('modify', file => this.dispatchFile(file, file.path)));
+      this.registerEvent(vault.on('modify', file => this.dispatchFile(file, file.path, false, true)));
       this.registerEvent(vault.on('delete', file => this.dispatchFile(file, file.path, true)));
       this.registerEvent(vault.on('rename', (file, oldPath) => {
         this.dispatchFile(file, oldPath, true);
@@ -114,19 +114,29 @@ export default class Murmline extends Plugin {
     this.session?.dispose();
   }
 
-  private dispatchFile(file: TAbstractFile, path: string, moved = false) {
+  private dispatchFile(file: TAbstractFile, path: string, moved = false, modified = false) {
     if (file instanceof TFile && path.endsWith('.md')) this.noteIndex.invalidate();
+    const prevId = file instanceof TFile ? this.store.cachedIdAt(file, path) : null;
+    if (modified && file instanceof TFile) this.store.markModified(file);
     const id = file instanceof TFile ? this.store.idAt(file, path) : null;
+    const fallbackId = !id && file instanceof TFile && isDatedPostPath(path) ? this.store.lastKnownIdAt(file, path) : null;
+    const affectedIds = [prevId, id, fallbackId].filter((v, i, arr): v is string => !!v && arr.indexOf(v) === i);
     this.session.quoteTargetChanged(path, moved);
-    for (const view of this.views) view.handleExternalChange(path, id, moved);
     if (this.recordIndex.isActive) {
       if (moved && file instanceof TFile && !id && isDatedPostPath(path)) {
         this.recordIndex.notifyRemovedFile(file, path);
       }
       const unknown = file instanceof TFile && !moved && !id && isDatedPostPath(path) ? [file] : undefined;
-      if (id || path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path) || unknown) {
-        this.recordIndex.notifyChange(id ? [id] : [path], unknown);
+      if (affectedIds.length || path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path) || unknown) {
+        this.recordIndex.notifyChange(affectedIds.length ? affectedIds : [path], unknown);
       }
+    }
+    if (affectedIds.length) {
+      for (const view of this.views) {
+        for (const affectedId of affectedIds) view.handleExternalChange(path, affectedId, moved);
+      }
+    } else {
+      for (const view of this.views) view.handleExternalChange(path, null, moved);
     }
   }
 

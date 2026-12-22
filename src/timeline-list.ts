@@ -2,6 +2,15 @@ import { setIcon } from 'obsidian';
 import { errorDetail, type QuoteSnapshot, type Row } from './feed';
 import type { Language } from './i18n';
 import { createdAt, dayKey, dayLabel, localTime, tokenizeBody, type Post } from './post';
+import {
+  formatAnniversaryDivider,
+  formatCalendarDivider,
+  formatFullDate,
+  localDay,
+  type LocalDay,
+} from './review';
+
+export type DividerMode = 'timeline' | 'anniversary' | 'calendar' | 'random';
 
 type Handlers = {
   menu: (post: Post, button: HTMLButtonElement) => void;
@@ -12,6 +21,7 @@ type Handlers = {
   wikilink: (linkpath: string, sourceId: string) => void;
   toggleLike: (id: string, desired: boolean) => void;
   startQuote: (post: Post) => void;
+  showFollowUps?: (id: string, button: HTMLButtonElement) => void;
 };
 
 export type RowMeta = {
@@ -21,6 +31,10 @@ export type RowMeta = {
   likesHasConfirmed: boolean;
   quoteCount: (id: string) => number | undefined;
   quoteDisabled: boolean;
+  dividerMode?: DividerMode;
+  today?: LocalDay;
+  now?: Date;
+  preserveScroll?: boolean;
 };
 
 type Item = {
@@ -32,7 +46,7 @@ type Item = {
   actions: HTMLElement;
   likeBtn: HTMLButtonElement;
   quoteBtn: HTMLButtonElement;
-  quoteCount: HTMLElement;
+  quoteCount: HTMLButtonElement;
   action: HTMLButtonElement;
   quote?: HTMLElement;
   quoteMeta?: HTMLElement;
@@ -44,8 +58,6 @@ type Item = {
   wasLiked?: boolean;
   wasUnknown?: boolean;
 };
-
-let countIdSeq = 0;
 
 export class TimelineList {
   private items = new Map<string, Item>();
@@ -73,24 +85,32 @@ export class TimelineList {
       attr: { type: 'button' },
     });
     setIcon(quoteBtn, 'corner-up-left');
-    const countId = 'murmline-qcount-' + (++countIdSeq);
-    const quoteCount = quoteGroup.createSpan({
+    const quoteCount = quoteGroup.createEl('button', {
       cls: 'murmline-quote-count',
-      attr: { id: countId },
+      attr: { type: 'button' },
     });
     quoteCount.hidden = true;
     const action = row.createEl('button', { cls: 'clickable-icon murmline-action' });
     return { el, divider, time, content, body, actions, likeBtn, quoteBtn, quoteCount, action };
   }
 
+  private formatDivider(date: Date, now: Date, mode: DividerMode, today: LocalDay): string {
+    if (mode === 'anniversary') return formatAnniversaryDivider(date, today, this.lang);
+    if (mode === 'calendar') return formatCalendarDivider(date, today, this.lang);
+    if (mode === 'random') return formatFullDate(date, this.lang);
+    return dayLabel(date, now, this.lang);
+  }
+
   render(rows: Map<string, Row>, clock: string, meta?: RowMeta) {
+    const dividerMode = meta?.dividerMode ?? 'timeline';
+    const renderClock = dividerMode + '|' + clock;
     const ids = [...rows.keys()].sort().reverse();
     const top = this.scroll.getBoundingClientRect().top;
     const active = this.container.ownerDocument.activeElement;
     // Preserve a partly visible entry, including its offset above the viewport.
     let anchor: Item | undefined;
     let offset = 0;
-    if (this.scroll.scrollTop > 0) {
+    if (meta?.preserveScroll !== false && this.scroll.scrollTop > 0) {
       for (const el of this.container.children) {
         const item = this.items.get((el as HTMLElement).dataset.id!);
         if (!item?.row || !rows.has(item.row.id)) continue;
@@ -107,7 +127,8 @@ export class TimelineList {
     }
     let next = this.container.firstElementChild;
     let previousDay = '';
-    const now = new Date();
+    const now = meta?.now ?? new Date();
+    const today = meta?.today ?? localDay(now);
     const dates = ids.map(id => createdAt(id));
     const keys = dates.map(date => dayKey(date));
     for (let i = 0; i < ids.length; i++) {
@@ -123,7 +144,7 @@ export class TimelineList {
       const divider = key !== previousDay;
       const dayEnd = keys[i + 1] !== key;
       const time = localTime(date);
-      const clockChanged = item.clock !== clock;
+      const clockChanged = item.clock !== renderClock;
       item.el.classList.toggle('is-day-start', divider);
       item.el.classList.toggle('is-day-end', dayEnd);
       if ('text' in row && (item.row !== row || clockChanged)) {
@@ -131,11 +152,11 @@ export class TimelineList {
       }
       if (clockChanged || item.divider.hidden === divider || item.dateKey !== key) {
         item.divider.hidden = !divider;
-        if (divider) item.divider.setText(dayLabel(date, now, this.lang));
+        if (divider) item.divider.setText(this.formatDivider(date, now, dividerMode, today));
         item.time.setText(time);
         item.time.setAttribute('datetime', date.toISOString());
         item.dateKey = key;
-        item.clock = clock;
+        item.clock = renderClock;
       }
       previousDay = key;
       if (item.row === row) {
@@ -221,18 +242,24 @@ export class TimelineList {
     item.quoteBtn.disabled = meta.quoteDisabled;
     item.quoteBtn.title = t.quote;
     item.quoteBtn.setAttribute('aria-label', t.quote);
+    item.quoteBtn.removeAttribute('aria-describedby');
     if (showCount) {
-      const countText = t.quoteCountLabel(count);
-      const countId = item.quoteCount.getAttribute('id');
-      if (countId) item.quoteBtn.setAttribute('aria-describedby', countId);
+      const countText = t.viewFollowUps(count);
       item.quoteCount.hidden = false;
       item.quoteCount.setText(String(count));
       item.quoteCount.setAttribute('aria-label', countText);
+      item.quoteCount.title = countText;
+      item.quoteCount.onclick = () => this.handlers.showFollowUps?.(id, item.quoteCount);
     } else {
-      item.quoteBtn.removeAttribute('aria-describedby');
+      if (this.container.ownerDocument.activeElement === item.quoteCount) {
+        if (!item.quoteBtn.disabled) item.quoteBtn.focus({ preventScroll: true });
+        else item.action.focus({ preventScroll: true });
+      }
       item.quoteCount.hidden = true;
       item.quoteCount.setText('');
       item.quoteCount.removeAttribute('aria-label');
+      item.quoteCount.title = '';
+      item.quoteCount.onclick = null;
     }
     item.quoteBtn.onclick = () => this.handlers.startQuote({ id, text: row.text, quoteId: row.quote?.id });
   }
@@ -350,6 +377,40 @@ export class TimelineList {
     if (!item || item.actions.hidden || item.likeBtn.getAttribute('aria-disabled') === 'true') return false;
     item.likeBtn.focus({ preventScroll });
     return true;
+  }
+
+  focusQuote(id: string, preventScroll = true) {
+    const item = this.items.get(id);
+    if (!item || item.actions.hidden || item.quoteBtn.disabled) return false;
+    item.quoteBtn.focus({ preventScroll });
+    return true;
+  }
+
+  focusFollowUps(id: string, preventScroll = true) {
+    const item = this.items.get(id);
+    if (!item || item.actions.hidden || item.quoteCount.hidden) return false;
+    item.quoteCount.focus({ preventScroll });
+    return true;
+  }
+
+  getScrollAnchor(): { id: string; offset: number } | null {
+    if (this.scroll.scrollTop <= 0) return null;
+    const top = this.scroll.getBoundingClientRect().top;
+    for (const el of this.container.children) {
+      const id = (el as HTMLElement).dataset.id;
+      if (!id || !this.items.has(id)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > top) return { id, offset: rect.top - top };
+    }
+    return null;
+  }
+
+  restoreScrollAnchor(anchor: { id: string; offset: number } | null) {
+    if (!anchor) return;
+    const item = this.items.get(anchor.id);
+    if (!item) return;
+    const top = this.scroll.getBoundingClientRect().top;
+    this.scroll.scrollTop += item.el.getBoundingClientRect().top - (top + anchor.offset);
   }
 
   hasFocusIn(id: string): boolean {

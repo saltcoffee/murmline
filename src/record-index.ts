@@ -7,11 +7,24 @@ export type VerifiedPost = { quoteId?: string };
 export type VerifiedById = Map<string, VerifiedPost>;
 export type SourcesByTarget = Map<string, Set<string>>;
 
+export type VerifiedDelta = {
+  fromRevision: number;
+  toRevision: number;
+  added: readonly string[];
+  removed: readonly string[];
+};
+
 export type RecordIndexSnapshot = {
   revision: number;
+  verifiedRevision?: number;
+  verifiedDelta?: VerifiedDelta;
   verifiedIds: ReadonlySet<string>;
   sourcesByTarget: ReadonlyMap<string, ReadonlySet<string>>;
   pendingOrFailedIds: ReadonlySet<string>;
+  pendingIds: ReadonlySet<string>;
+  failedIds: ReadonlySet<string>;
+  pendingUnknownCount: number;
+  failedUnknownCount: number;
   listingComplete: boolean;
   hasUnknownIdentity: boolean;
   failedCount: number;
@@ -71,9 +84,14 @@ export class RecordIndex {
   private inFlightUnknown = false;
   private generation = 0;
   private revision = 0;
+  private verifiedRevision = 0;
+  private pendingAdded = new Set<string>();
+  private pendingRemoved = new Set<string>();
+  private lastVerifiedDelta?: VerifiedDelta;
   private listingComplete = false;
   private listingFailed = false;
   private needsRescan = false;
+  private cachedSnapshot?: RecordIndexSnapshot;
 
   constructor(
     private readonly store: Store,
@@ -100,20 +118,35 @@ export class RecordIndex {
   }
 
   get snapshot(): RecordIndexSnapshot {
-    const pendingOrFailedIds = new Set<string>([...this.pending, ...this.failed]);
-    if (this.inFlightId) pendingOrFailedIds.add(this.inFlightId);
-    const hasUnknownIdentity = this.unknownFiles.size > 0 || this.failedUnknownFiles.size > 0 || this.inFlightUnknown;
-    return {
+    if (this.cachedSnapshot && this.cachedSnapshot.revision === this.revision) {
+      return this.cachedSnapshot;
+    }
+    const pendingIds = new Set<string>(this.pending);
+    if (this.inFlightId) pendingIds.add(this.inFlightId);
+    const failedIds = new Set<string>(this.failed);
+    const pendingOrFailedIds = new Set<string>([...pendingIds, ...failedIds]);
+    const pendingUnknownCount = this.unknownFiles.size + (this.inFlightUnknown ? 1 : 0);
+    const failedUnknownCount = this.failedUnknownFiles.size;
+    const hasUnknownIdentity = pendingUnknownCount > 0 || failedUnknownCount > 0;
+    const snap: RecordIndexSnapshot = {
       revision: this.revision,
+      verifiedRevision: this.verifiedRevision,
+      verifiedDelta: this.lastVerifiedDelta,
       verifiedIds: new Set(this.verifiedById.keys()),
       sourcesByTarget: this.sourcesByTarget,
       pendingOrFailedIds,
+      pendingIds,
+      failedIds,
+      pendingUnknownCount,
+      failedUnknownCount,
       listingComplete: this.listingComplete,
       hasUnknownIdentity,
       failedCount: this.failedCount,
       listingFailed: this.listingFailed,
       countsReady: this.countsReady,
     };
+    this.cachedSnapshot = snap;
+    return snap;
   }
 
   quoteCount(targetId: string): number | undefined {
@@ -121,8 +154,44 @@ export class RecordIndex {
     return this.sourcesByTarget.get(targetId)?.size ?? 0;
   }
 
-  directSources(targetId: string): ReadonlySet<string> {
-    return this.sourcesByTarget.get(targetId) ?? new Set();
+  directSources(targetId: string): string[] {
+    const sources = this.sourcesByTarget.get(targetId);
+    return sources ? [...sources].sort() : [];
+  }
+
+  reportInvalidOrMissing(id: string, readStamp?: FileStamp) {
+    if (!this.active) return;
+    const latest = this.store.file(id);
+    if (!latest) {
+      this.bumpId(id);
+      const hadPending = this.pending.delete(id);
+      const hadFailed = this.failed.delete(id);
+      const hadVerified = this.removeVerified(id);
+      if (hadPending || hadFailed || hadVerified) this.emit();
+      return;
+    }
+    // Require exact TFile object identity and stat match before removing a verified ID.
+    if (readStamp && sameStamp(readStamp, latest)) {
+      this.bumpId(id);
+      const hadPending = this.pending.delete(id);
+      const hadFailed = this.failed.delete(id);
+      const hadVerified = this.removeVerified(id);
+      if (hadPending || hadFailed || hadVerified) this.emit();
+      return;
+    }
+    if (this.pending.has(id) || this.inFlightId === id) return;
+    const existingStamp = this.fileStamps.get(id);
+    if (existingStamp && sameStamp(existingStamp, latest) && this.verifiedById.has(id)) return;
+    this.bumpId(id);
+    this.failed.delete(id);
+    this.pending.add(id);
+    this.emit();
+    this.scheduleRun();
+  }
+
+  reportStale(id: string) {
+    if (!this.active || this.pending.has(id) || this.inFlightId === id) return;
+    this.notifyChange([id]);
   }
 
   subscribe(listener: (snapshot: RecordIndexSnapshot) => void): () => void {
@@ -132,6 +201,21 @@ export class RecordIndex {
 
   private emit() {
     this.revision++;
+    if (this.pendingAdded.size || this.pendingRemoved.size) {
+      const fromRevision = this.verifiedRevision;
+      this.verifiedRevision++;
+      this.lastVerifiedDelta = {
+        fromRevision,
+        toRevision: this.verifiedRevision,
+        added: [...this.pendingAdded],
+        removed: [...this.pendingRemoved],
+      };
+      this.pendingAdded.clear();
+      this.pendingRemoved.clear();
+    } else {
+      this.lastVerifiedDelta = undefined;
+    }
+    this.cachedSnapshot = undefined;
     const snap = this.snapshot;
     for (const listener of [...this.listeners]) listener(snap);
   }
@@ -175,6 +259,8 @@ export class RecordIndex {
     this.listingComplete = false;
     this.listingFailed = false;
     this.needsRescan = false;
+    this.lastVerifiedDelta = undefined;
+    this.cachedSnapshot = undefined;
   }
 
   retry() {
@@ -400,6 +486,10 @@ export class RecordIndex {
 
   private setVerified(id: string, quoteId: string | undefined, stamp: FileStamp) {
     const prev = this.verifiedById.get(id);
+    if (!prev) {
+      this.pendingRemoved.delete(id);
+      this.pendingAdded.add(id);
+    }
     if (prev?.quoteId && prev.quoteId !== quoteId) {
       const set = this.sourcesByTarget.get(prev.quoteId);
       if (set) {
@@ -424,6 +514,8 @@ export class RecordIndex {
     this.fileStamps.delete(id);
     if (!prev) return false;
     this.verifiedById.delete(id);
+    this.pendingAdded.delete(id);
+    this.pendingRemoved.add(id);
     if (prev.quoteId) {
       const set = this.sourcesByTarget.get(prev.quoteId);
       if (set) {
@@ -504,6 +596,8 @@ export class RecordIndex {
       const abs = this.store.app?.vault.getAbstractFileByPath(postPath(id));
       if (abs && typeof (abs as TFile).stat === 'object' && isDatedPostPath((abs as TFile).path)
         && !this.store.hasKnownStamp?.(abs as TFile)) {
+        this.failed.delete(id);
+        this.removeVerified(id);
         this.unknownFiles.add(abs as TFile);
         return true;
       }
