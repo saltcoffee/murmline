@@ -22,37 +22,106 @@ export function isDatedPostPath(path: string) {
   return DATED_FILE_PATH.test(path);
 }
 
+type FileStatKey = { ctime: number; mtime: number; size: number };
+type CachedStamp = FileStatKey & { stamp: number };
+
+function statKeyOf(file: TFile): FileStatKey {
+  return {
+    ctime: file.stat?.ctime ?? 0,
+    mtime: file.stat?.mtime ?? 0,
+    size: file.stat?.size ?? 0,
+  };
+}
+
+function sameFileStat(a: FileStatKey, file: TFile) {
+  return a.ctime === (file.stat?.ctime ?? 0)
+    && a.mtime === (file.stat?.mtime ?? 0)
+    && a.size === (file.stat?.size ?? 0);
+}
+
 export class PostStore {
-  private readonly stamps = new WeakMap<TFile, number>();
+  private readonly stamps = new WeakMap<TFile, CachedStamp>();
+  private readonly unconfirmedModified = new WeakMap<TFile, FileStatKey>();
   private readonly stampVersions = new WeakMap<TFile, number>();
 
   private bumpStampVersion(file: TFile) {
     this.stampVersions.set(file, (this.stampVersions.get(file) ?? 0) + 1);
   }
 
-  // The vault emits create before its metadata index is ready. Remember local
-  // writes immediately, and keep the last known stamp for delete/rename events.
-  idAt(file: TFile, path = file.path) {
-    if (!/^Murmline\/\d{4}-\d{2}\/\d{4}\./.test(path)) return pathId(path);
-    const stamp = this.stamps.get(file) ?? this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED];
-    const id = pathId(path, stamp);
-    if (id && this.stamps.get(file) !== Number(id.slice(0, 13))) {
-      this.stamps.set(file, Number(id.slice(0, 13)));
+  private rememberStamp(file: TFile, stamp: number) {
+    const { ctime, mtime, size } = statKeyOf(file);
+    this.unconfirmedModified.delete(file);
+    const prev = this.stamps.get(file);
+    if (!prev || prev.stamp !== stamp || prev.ctime !== ctime || prev.mtime !== mtime || prev.size !== size) {
+      this.stamps.set(file, { stamp, ctime, mtime, size });
       this.bumpStampVersion(file);
     }
+  }
+
+  // Non-mutating lookup of the last confirmed cached ID for a file before re-evaluating.
+  cachedIdAt(file: TFile, path = file.path) {
+    if (!/^Murmline\/\d{4}-\d{2}\/\d{4}\./.test(path)) return pathId(path);
+    return pathId(path, this.stamps.get(file)?.stamp);
+  }
+
+  // Mark a modified dated file as having an unconfirmed frontmatter timestamp until
+  // metadataChanged or resolveDatedFile verifies the new file stat.
+  markModified(file: TFile) {
+    if (!isDatedPostPath(file.path)) return;
+    const cached = this.stamps.get(file);
+    if (cached && sameFileStat(cached, file)) return;
+    this.unconfirmedModified.set(file, statKeyOf(file));
+  }
+
+  // The vault emits create/modify before its metadata index is ready. Remember local
+  // writes bound to file stat, and keep the last known stamp for delete/rename events.
+  idAt(file: TFile, path = file.path) {
+    if (!/^Murmline\/\d{4}-\d{2}\/\d{4}\./.test(path)) return pathId(path);
+    const cached = this.stamps.get(file);
+    if (path !== file.path) {
+      const stamp = cached?.stamp ?? this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED];
+      return pathId(path, stamp);
+    }
+    if (cached && sameFileStat(cached, file)) {
+      return pathId(path, cached.stamp);
+    }
+    const unconfirmed = this.unconfirmedModified.get(file);
+    if (unconfirmed && sameFileStat(unconfirmed, file)) {
+      return null;
+    }
+    const metaStamp = this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED];
+    if (typeof metaStamp !== 'number') return null;
+    // If file stat changed since cached confirmation, metadataCache may still hold the old stamp.
+    if (cached && !sameFileStat(cached, file) && metaStamp === cached.stamp) return null;
+    const id = pathId(path, metaStamp);
+    if (id) this.rememberStamp(file, Number(id.slice(0, 13)));
     return id;
   }
 
+  lastKnownIdAt(file: TFile, path = file.path) {
+    if (!/^Murmline\/\d{4}-\d{2}\/\d{4}\./.test(path)) return pathId(path);
+    const cached = this.stamps.get(file);
+    const metaStamp = this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED];
+    return pathId(path, cached?.stamp ?? metaStamp);
+  }
+
   hasKnownStamp(file: TFile) {
-    return this.stamps.has(file) || typeof this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED] === 'number';
+    const cached = this.stamps.get(file);
+    if (cached && sameFileStat(cached, file)) return true;
+    const unconfirmed = this.unconfirmedModified.get(file);
+    if (unconfirmed && sameFileStat(unconfirmed, file)) return false;
+    const metaStamp = this.app.metadataCache.getFileCache(file)?.frontmatter?.[CREATED];
+    if (typeof metaStamp !== 'number') return false;
+    if (cached && !sameFileStat(cached, file) && metaStamp === cached.stamp) return false;
+    return true;
   }
 
   metadataChanged(file: TFile, stamp: unknown) {
-    const previous = pathId(file.path, this.stamps.get(file));
+    this.unconfirmedModified.delete(file);
+    const previous = pathId(file.path, this.stamps.get(file)?.stamp);
     const current = pathId(file.path, stamp);
     if (current && current[13] === '@') {
-      this.stamps.set(file, Number(current.slice(0, 13)));
-      this.bumpStampVersion(file);
+      this.rememberStamp(file, Number(current.slice(0, 13)));
     } else if (this.stamps.delete(file)) {
       this.bumpStampVersion(file);
     }
@@ -85,8 +154,7 @@ export class PostStore {
     const stamp = frontmatter?.[CREATED];
     const id = pathId(path, stamp);
     if (id && id[13] === '@') {
-      this.stamps.set(file, Number(id.slice(0, 13)));
-      this.bumpStampVersion(file);
+      this.rememberStamp(file, Number(id.slice(0, 13)));
       return id;
     }
     return null;
@@ -208,8 +276,7 @@ export class PostStore {
         file = existing;
       }
       if (dated) {
-        this.stamps.set(file, stamp);
-        this.bumpStampVersion(file);
+        this.rememberStamp(file, stamp);
       }
       return;
     }

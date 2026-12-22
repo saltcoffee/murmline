@@ -2,13 +2,17 @@ import { ItemView, Menu, Notice, Scope, setIcon, TFile, type TAbstractFile, type
 import { Composer } from './composer';
 import { ComposerSession } from './composer-session';
 import { DeleteModal } from './delete-modal';
-import { errorDetail, Feed, type SearchBegin } from './feed';
+import { errorDetail, Feed, type Row, type SearchBegin } from './feed';
+import { FollowUpsModal } from './follow-ups-modal';
 import type { Language } from './i18n';
 import { LikesStore, type LikesChange, type ScopeName } from './likes-store';
 import { NoteIndex } from './note-suggest';
 import { createdAt, dayKey, localTime, matchesQuery, parseQuery, Post, postPath, ROOT, splitLinkpath } from './post';
 import { CREATED, isDatedPostPath, PostStore } from './post-store';
 import { RecordIndex } from './record-index';
+import type { MainSection, ReviewMode } from './review';
+import { ReviewPanel } from './review-panel';
+import { ReviewSession } from './review-session';
 import { TagIndex } from './tag-index';
 import { TagSuggest } from './tag-suggest';
 import { TimelineList } from './timeline-list';
@@ -27,6 +31,8 @@ export type TimelineViewDeps = {
   onViewClose?: (view: TimelineView) => void;
   onDeleted?: (id: string) => void;
   centralEvents?: boolean;
+  now?: () => Date;
+  randomUnit?: () => number;
 };
 
 export class TimelineView extends ItemView {
@@ -35,6 +41,8 @@ export class TimelineView extends ItemView {
   private readonly recordIndex: RecordIndex;
   private readonly session: ComposerSession;
   private readonly noteIndex: NoteIndex;
+  private readonly reviewSession: ReviewSession;
+  private readonly now: () => Date;
   private readonly ownsLikes: boolean;
   private readonly ownsRecordIndex: boolean;
   private readonly ownsSession: boolean;
@@ -44,17 +52,20 @@ export class TimelineView extends ItemView {
   private composer!: Composer;
   private searchSuggest?: TagSuggest;
   private list!: TimelineList;
+  private reviewPanel!: ReviewPanel;
   private status!: HTMLElement;
   private older!: HTMLButtonElement;
   private navEl!: HTMLElement;
   private allBtn!: HTMLButtonElement;
   private likedBtn!: HTMLButtonElement;
+  private reviewBtn!: HTMLButtonElement;
   private noticeBar!: HTMLElement;
   private searchBar!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private searchClear!: HTMLButtonElement;
   private searchStatus!: HTMLElement;
   private modal?: DeleteModal;
+  private followUpsModal?: FollowUpsModal;
   private unsubLikes?: () => void;
   private unsubIndex?: () => void;
   private unsubSession?: () => void;
@@ -67,12 +78,16 @@ export class TimelineView extends ItemView {
   private timelinePageInFlight = false;
   private filterReady = false;
   private indexStarted = false;
+  private section: MainSection = 'all';
   private scopeName: ScopeName = 'all';
+  private savedSearchQuery = '';
+  private pendingAnchorRestore = false;
   private failedFilter?: { scope: ScopeName; query: string };
   private pendingUnlikeFocus?: { id: string; neighbors: Array<string | undefined>; sessionToken: number };
   private lastComposerLocked = false;
   private pageToken?: number;
   private pageFocus?: string | null;
+  private reviewPageFocus?: { active: boolean };
   private searchComposing = false;
   private pageError = '';
   private flushError = '';
@@ -88,6 +103,7 @@ export class TimelineView extends ItemView {
     private readonly deps: TimelineViewDeps = {},
   ) {
     super(leaf);
+    this.now = deps.now ?? (() => new Date());
     this.feed = new Feed(store);
     this.ownsLikes = !deps.likes;
     this.likes = deps.likes ?? LikesStore.fromPlugin(async () => null, async () => {}, store);
@@ -104,22 +120,37 @@ export class TimelineView extends ItemView {
         this.handlePublished(post, text);
       },
     });
+    this.reviewSession = new ReviewSession(
+      store,
+      this.recordIndex,
+      () => { if (this.live) this.render(); },
+      { now: this.now, randomUnit: deps.randomUnit },
+    );
 
     this.scope = new Scope(this.app.scope);
     this.scope.register(['Mod'], 'Enter', event => {
+      if (this.followUpsModal || this.modal) return;
       if (!this.composer || event.target !== this.composer.input || event.isComposing || this.composer.isComposing) return;
       event.stopPropagation();
       void this.composer.submit();
       return false;
     });
     this.scope.register(['Mod'], 'f', event => {
-      if (!this.searchInput || this.searchBar.hidden) return;
+      if (this.followUpsModal || this.modal) return;
+      if (!this.searchInput) return;
+      if (this.section === 'review') {
+        event.preventDefault();
+        this.leaveReviewToSearch(this.savedSearchQuery, true);
+        return false;
+      }
+      if (this.searchBar.hidden) return;
       event.preventDefault();
       this.searchInput.focus();
       this.searchInput.select();
       return false;
     });
     this.scope.register([], 'Escape', event => {
+      if (this.followUpsModal || this.modal) return;
       if (event.isComposing || this.searchComposing || this.composer?.isComposing) return;
       if (this.composer && event.target === this.composer.input && this.composer.suggest.isOpen) {
         event.stopPropagation();
@@ -239,8 +270,14 @@ export class TimelineView extends ItemView {
       text: t.likes,
       attr: { type: 'button' },
     });
-    this.allBtn.onclick = () => this.switchScope('all');
-    this.likedBtn.onclick = () => this.switchScope('liked');
+    this.reviewBtn = this.navEl.createEl('button', {
+      cls: 'murmline-nav-btn',
+      text: t.review,
+      attr: { type: 'button' },
+    });
+    this.allBtn.onclick = () => this.switchSection('all');
+    this.likedBtn.onclick = () => this.switchSection('liked');
+    this.reviewBtn.onclick = () => this.switchSection('review');
 
     this.noticeBar = column.createDiv({ cls: 'murmline-banners', attr: { role: 'status', 'aria-live': 'polite' } });
     this.noticeBar.hidden = true;
@@ -248,15 +285,38 @@ export class TimelineView extends ItemView {
     this.searchStatus = column.createDiv({ cls: 'murmline-search-status', attr: { role: 'status', 'aria-live': 'polite' } });
     this.searchStatus.hidden = true;
 
-    this.list = new TimelineList(column.createDiv(), root, this.lang, {
+    const reviewTopHost = column.createDiv();
+    const listHost = column.createDiv();
+    const reviewBottomHost = column.createDiv();
+
+    this.reviewPanel = new ReviewPanel(reviewTopHost, reviewBottomHost, this.lang, {
+      onModeChange: (mode: ReviewMode) => this.switchReviewMode(mode),
+      onPrevMonth: () => this.reviewSession.prevMonth(),
+      onNextMonth: () => this.reviewSession.nextMonth(),
+      onGoToday: () => this.reviewSession.goToday(),
+      onSelectDay: day => this.reviewSession.selectDay(day),
+      onDrawAnother: () => this.reviewSession.drawAnother(),
+      onRetryRandomDraw: () => this.reviewSession.retryRandomDraw(),
+      onRetryScope: () => this.reviewSession.retryScope(),
+      onBackToAll: () => this.switchSection('all'),
+    });
+
+    this.list = new TimelineList(listHost, root, this.lang, {
       menu: (post, button) => this.menu(post, button),
-      retry: id => void this.run(async () => { await this.feed.reload(id); this.tagIndex.invalidate(); }),
+      retry: id => {
+        if (this.section === 'review') void this.reviewSession.retryRow(id);
+        else void this.run(async () => { await this.feed.reload(id); this.tagIndex.invalidate(); });
+      },
       quote: id => this.revealQuote(id),
-      retryQuote: id => void this.run(async () => { await this.feed.retryQuote(id); }),
-      tag: tag => this.toggleTag(tag),
+      retryQuote: id => {
+        if (this.section === 'review') void this.reviewSession.retryQuote(id);
+        else void this.run(async () => { await this.feed.retryQuote(id); });
+      },
+      tag: tag => this.handleTagClick(tag),
       wikilink: (linkpath, sourceId) => void this.openWikilink(linkpath, sourceId),
       toggleLike: (id, desired) => void this.toggleLike(id, desired),
       startQuote: post => this.startQuote(post),
+      showFollowUps: id => this.showFollowUps(id),
     });
 
     this.status = column.createDiv({ cls: 'murmline-status', attr: { role: 'status' } });
@@ -265,7 +325,11 @@ export class TimelineView extends ItemView {
     this.older.onclick = event => this.olderAction(event.detail === 0);
 
     this.unsubLikes = this.likes.subscribe(change => this.onLikesChanged(change));
-    this.unsubIndex = this.recordIndex.subscribe(() => { if (this.live) this.render(); });
+    this.unsubIndex = this.recordIndex.subscribe(() => {
+      if (!this.live) return;
+      if (this.reviewSession.isActive) this.reviewSession.onIndexUpdated();
+      else this.render();
+    });
     this.lastComposerLocked = this.session.isLocked;
     this.unsubSession = this.session.subscribe(() => {
       const locked = this.session.isLocked;
@@ -289,7 +353,7 @@ export class TimelineView extends ItemView {
       if (!this.deps.centralEvents) {
         const vault = this.app.vault;
         this.registerEvent(vault.on('create', file => this.handleVaultFile(file, file.path)));
-        this.registerEvent(vault.on('modify', file => this.handleVaultFile(file, file.path)));
+        this.registerEvent(vault.on('modify', file => this.handleVaultFile(file, file.path, false, true)));
         this.registerEvent(vault.on('delete', file => this.handleVaultFile(file, file.path, true)));
         this.registerEvent(vault.on('rename', (file, oldPath) => {
           this.handleVaultFile(file, oldPath, true);
@@ -306,16 +370,27 @@ export class TimelineView extends ItemView {
     });
   }
 
-  handleVaultFile(file: TAbstractFile, path: string, moved = false) {
+  handleVaultFile(file: TAbstractFile, path: string, moved = false, modified = false) {
     if (!this.live) return;
     if (file instanceof TFile && path.endsWith('.md')) this.noteIndex.invalidate();
+    const prevId = file instanceof TFile ? this.store.cachedIdAt?.(file, path) ?? null : null;
+    if (modified && file instanceof TFile) this.store.markModified?.(file);
     const id = file instanceof TFile ? this.store.idAt(file, path) : null;
-    this.change(path, id, moved);
+    const fallbackId = !id && file instanceof TFile && isDatedPostPath(path) ? this.store.lastKnownIdAt?.(file, path) ?? null : null;
+    const affectedIds = [prevId, id, fallbackId].filter((v, i, arr): v is string => !!v && arr.indexOf(v) === i);
     if (!this.deps.centralEvents) {
-      const unknown = file instanceof TFile && !moved && !id && isDatedPostPath(path) ? [file] : undefined;
-      if (id || path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path) || unknown) {
-        this.recordIndex.notifyChange(id ? [id] : [path], unknown);
+      if (moved && file instanceof TFile && !id && isDatedPostPath(path)) {
+        this.recordIndex.notifyRemovedFile(file, path);
       }
+      const unknown = file instanceof TFile && !moved && !id && isDatedPostPath(path) ? [file] : undefined;
+      if (affectedIds.length || path === ROOT || /^Murmline\/\d{4}-\d\d$/.test(path) || unknown) {
+        this.recordIndex.notifyChange(affectedIds.length ? affectedIds : [path], unknown);
+      }
+    }
+    if (affectedIds.length) {
+      for (const affectedId of affectedIds) this.change(path, affectedId, moved);
+    } else {
+      this.change(path, null, moved);
     }
   }
 
@@ -338,14 +413,31 @@ export class TimelineView extends ItemView {
     this.tagIndex.remember(post.id, text);
     this.change(postPath(post.id), post.id);
     if (!this.deps.centralEvents) this.recordIndex.notifyPublished(post.id, post.quoteId);
+    this.reviewSession.handlePublished(post);
   }
 
   handleExternalChange(path: string, id: string | null, moved = false) {
     this.change(path, id, moved);
   }
 
+  private visibleRows(): Map<string, Row> {
+    return this.section === 'review' ? this.reviewSession.currentRows : this.feed.rows;
+  }
+
+  private activeNavButton(): HTMLButtonElement {
+    if (this.section === 'review') return this.reviewBtn;
+    return this.scopeName === 'liked' ? this.likedBtn : this.allBtn;
+  }
+
   private notifyPublishVisibility(post: Post, text: string) {
     const { t } = this.lang;
+    if (this.section === 'review') {
+      if (this.reviewSession.isPostVisible(post)) return;
+      const query = parseQuery(this.savedSearchQuery);
+      const matchesSearch = !query || matchesQuery(text, query);
+      new Notice(matchesSearch ? t.publishedInAll : t.publishedClearSearch);
+      return;
+    }
     const query = parseQuery(this.searchInput.value);
     const matchesSearch = !query || matchesQuery(text, query);
     if (this.scopeName === 'liked') {
@@ -353,20 +445,79 @@ export class TimelineView extends ItemView {
     } else if (!matchesSearch) {
       new Notice(t.publishedClearSearch);
     }
-    void post;
   }
 
-  private switchScope(next: ScopeName) {
-    if (this.scopeName === next) return;
-    this.applyFilter(next, this.searchInput.value);
+  private switchSection(next: MainSection) {
+    if (this.section === next) return;
+    if (next === 'review') {
+      this.savedSearchQuery = this.searchInput.value;
+      if (this.searchTimer !== undefined) {
+        this.contentEl.ownerDocument.defaultView?.clearTimeout(this.searchTimer);
+        this.searchTimer = undefined;
+      }
+      this.searchSuggest?.close();
+      this.feed.endSearch();
+      this.scopeName = this.feed.scope;
+      this.pageToken = undefined;
+      this.filterLoading = false;
+      this.section = 'review';
+      this.reviewPanel.setVisible(true);
+      this.ensureIndexStarted();
+      this.pendingAnchorRestore = true;
+      this.reviewSession.enter();
+      this.render();
+      return;
+    }
+    if (this.section === 'review') {
+      this.reviewSession.saveAnchor(this.list.getScrollAnchor());
+      this.reviewSession.leave();
+      this.reviewPanel.setVisible(false);
+      this.searchInput.value = this.savedSearchQuery;
+      this.updateSearchClear();
+      this.section = this.applyFilter(next, this.savedSearchQuery) ? next : this.feed.scope;
+      this.scopeName = this.feed.scope;
+      this.render();
+      return;
+    }
+    if (this.applyFilter(next, this.searchInput.value)) {
+      this.section = next;
+      this.render();
+    } else {
+      this.section = this.feed.scope;
+      this.scopeName = this.feed.scope;
+      this.render();
+    }
+  }
+
+  private switchReviewMode(mode: ReviewMode) {
+    if (this.section !== 'review' || this.reviewSession.mode === mode) return;
+    this.reviewSession.saveAnchor(this.list.getScrollAnchor());
+    this.pendingAnchorRestore = true;
+    this.reviewSession.setMode(mode);
+  }
+
+  private leaveReviewToSearch(query: string, selectAll: boolean) {
+    this.reviewSession.saveAnchor(this.list.getScrollAnchor());
+    this.reviewSession.leave();
+    this.reviewPanel.setVisible(false);
+    this.savedSearchQuery = query;
+    this.searchSuggest?.close();
+    this.searchInput.value = query;
+    this.updateSearchClear();
+    this.section = this.applyFilter('all', query) ? 'all' : this.feed.scope;
+    this.scopeName = this.feed.scope;
+    this.render();
+    this.searchBar.hidden = false;
+    this.searchInput.focus();
+    if (selectAll) this.searchInput.select();
   }
 
   private async toggleLike(id: string, desired: boolean) {
     const sessionToken = this.feed.session;
-    const ids = [...this.feed.rows.keys()].sort().reverse();
+    const ids = [...this.visibleRows().keys()].sort().reverse();
     const idx = ids.indexOf(id);
     const neighbors = [ids[idx + 1], ids[idx - 1]];
-    if (!desired && this.scopeName === 'liked') {
+    if (!desired && this.section === 'liked') {
       this.pendingUnlikeFocus = { id, neighbors, sessionToken };
     }
 
@@ -382,7 +533,7 @@ export class TimelineView extends ItemView {
 
   private onLikesChanged(change: LikesChange) {
     if (!this.live) return;
-    if (this.scopeName === 'liked' && change.changedIds.size) {
+    if (this.section === 'liked' && change.changedIds.size) {
       const token = this.feed.session;
       const changedIds = new Set(change.changedIds);
       const likedIds = new Set(change.snapshot.likedIds);
@@ -397,10 +548,10 @@ export class TimelineView extends ItemView {
       }
 
       void this.run(async () => {
-        if (token !== this.feed.session || this.scopeName !== 'liked') return;
+        if (token !== this.feed.session || this.section !== 'liked') return;
         await this.feed.likesChanged(changedIds, likedIds, () => this.live && token === this.feed.session);
       }, token).then(() => {
-        if (!shouldRestoreFocus || !focusPlan || !this.live || this.scopeName !== 'liked' || this.feed.session !== token) return;
+        if (!shouldRestoreFocus || !focusPlan || !this.live || this.section !== 'liked' || this.feed.session !== token) return;
         if (!focusPlan.neighbors.some(nid => nid && this.list.focusLike(nid))) {
           this.likedBtn.focus({ preventScroll: true });
         }
@@ -412,10 +563,14 @@ export class TimelineView extends ItemView {
 
   private checkClock() {
     if (!this.live || this.contentEl.ownerDocument.hidden) return;
-    const clock = Intl.DateTimeFormat().resolvedOptions().timeZone + '/' + dayKey(new Date());
+    const now = this.now();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone + '@' + now.getTimezoneOffset();
+    const clock = tz + '/' + dayKey(now);
     if (clock !== this.clock) {
       this.clock = clock;
       this.composer?.refreshClock();
+      this.reviewSession.onClockChanged(now);
+      this.followUpsModal?.onClockChanged();
       this.render();
     }
   }
@@ -449,6 +604,8 @@ export class TimelineView extends ItemView {
     }
     if (!this.deps.centralEvents) this.session.quoteTargetChanged(path, moved);
     this.modal?.changed(path, moved);
+    this.followUpsModal?.changed(path, id, moved);
+    this.reviewSession.handleExternalChange(path, id);
   }
 
   private async flush() {
@@ -512,9 +669,26 @@ export class TimelineView extends ItemView {
   }
 
   private olderAction(keyboard: boolean) {
+    if (this.section === 'review') {
+      if (this.older.getAttribute('aria-disabled') === 'true') return;
+      const focusState = keyboard ? { active: true } : undefined;
+      if (focusState) this.reviewPageFocus = focusState;
+      void this.reviewSession.loadMore().then(result => {
+        const shouldFocus = !!focusState && this.reviewPageFocus === focusState && focusState.active;
+        if (this.reviewPageFocus === focusState) this.reviewPageFocus = undefined;
+        if (!shouldFocus || !this.live || this.section !== 'review' || result.status !== 'done') return;
+        if (result.firstAdded && this.list.focus(result.firstAdded, false)) return;
+        const last = [...this.reviewSession.currentRows.keys()].sort()[0];
+        if (!last || !this.list.focus(last, false)) this.focusComposer();
+      });
+      return;
+    }
     if (this.pageError && this.filterError && this.failedFilter) {
       const target = this.failedFilter;
-      this.applyFilter(target.scope, target.query);
+      if (this.applyFilter(target.scope, target.query)) {
+        this.section = target.scope;
+        this.render();
+      }
       return;
     }
     this.page(keyboard);
@@ -522,6 +696,49 @@ export class TimelineView extends ItemView {
 
   private render() {
     const likesSnap = this.likes.snapshot;
+    const { t } = this.lang;
+
+    if (this.section === 'review') {
+      const model = this.reviewSession.getViewModel();
+      this.reviewPanel.setVisible(true);
+      this.reviewPanel.render(model);
+      this.searchBar.hidden = true;
+      this.searchSuggest?.close();
+      this.searchStatus.hidden = true;
+      this.list.render(model.rows, this.clock, {
+        isLiked: id => this.likes.isLiked(id),
+        isLikePending: id => this.likes.isPending(id),
+        likesAvailable: this.likes.isAvailable,
+        likesHasConfirmed: likesSnap.hasConfirmed,
+        quoteCount: id => this.recordIndex.quoteCount(id),
+        quoteDisabled: this.session.isLocked,
+        dividerMode: model.mode,
+        today: model.today,
+        now: this.now(),
+        preserveScroll: !this.pendingAnchorRestore,
+      });
+      if (this.pendingAnchorRestore && !model.loading) {
+        this.pendingAnchorRestore = false;
+        this.list.restoreScrollAnchor(this.reviewSession.getAnchor());
+      }
+      this.renderNav();
+      this.renderBanners(
+        likesSnap,
+        this.reviewPanel.hasPartialErrorBanner(model) ? 0 : this.recordIndex.failedCount,
+      );
+      if (this.status.textContent !== '') this.status.setText('');
+      const showMore = (model.mode === 'anniversary' || model.mode === 'calendar')
+        && (model.hasMore || model.loadingMore);
+      if (this.reviewPageFocus && !model.loadingMore) {
+        this.reviewPageFocus.active = this.contentEl.ownerDocument.activeElement === this.older;
+      }
+      this.older.hidden = !showMore;
+      this.older.setAttribute('aria-disabled', String(model.loadingMore));
+      this.older.setText(model.loadingMore ? t.loading : t.earlier);
+      return;
+    }
+
+    this.reviewPanel.setVisible(false);
     this.list.render(this.feed.rows, this.clock, {
       isLiked: id => this.likes.isLiked(id),
       isLikePending: id => this.likes.isPending(id),
@@ -529,12 +746,13 @@ export class TimelineView extends ItemView {
       likesHasConfirmed: likesSnap.hasConfirmed,
       quoteCount: id => this.recordIndex.quoteCount(id),
       quoteDisabled: this.session.isLocked,
+      dividerMode: 'timeline',
+      now: this.now(),
     });
 
     this.renderNav();
     this.renderBanners(likesSnap, this.recordIndex.failedCount);
 
-    const { t } = this.lang;
     const filtered = this.feed.filtered;
     const hasQuery = this.feed.hasQuery;
     const paging = this.pageToken === this.feed.session || (!filtered && this.timelinePageInFlight);
@@ -569,15 +787,16 @@ export class TimelineView extends ItemView {
   }
 
   private renderNav() {
-    const isAll = this.scopeName === 'all';
-    this.allBtn.classList.toggle('is-active', isAll);
-    this.likedBtn.classList.toggle('is-active', !isAll);
-    if (isAll) {
-      this.allBtn.setAttribute('aria-current', 'page');
-      this.likedBtn.removeAttribute('aria-current');
-    } else {
-      this.likedBtn.setAttribute('aria-current', 'page');
-      this.allBtn.removeAttribute('aria-current');
+    const entries: Array<[MainSection, HTMLButtonElement]> = [
+      ['all', this.allBtn],
+      ['liked', this.likedBtn],
+      ['review', this.reviewBtn],
+    ];
+    for (const [key, btn] of entries) {
+      const active = this.section === key;
+      btn.classList.toggle('is-active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
     }
   }
 
@@ -663,7 +882,7 @@ export class TimelineView extends ItemView {
     }, immediate ? 0 : 180);
   }
 
-  private applyFilter(nextScope: ScopeName, value: string) {
+  private applyFilter(nextScope: ScopeName, value: string): boolean {
     this.pageError = '';
     this.filterError = false;
     this.failedFilter = undefined;
@@ -680,7 +899,7 @@ export class TimelineView extends ItemView {
       this.failedFilter = { scope: nextScope, query: value };
       this.pageError = this.describeLoadError(error);
       this.render();
-      return;
+      return false;
     }
     this.scopeName = nextScope;
     const token = result.token;
@@ -691,7 +910,7 @@ export class TimelineView extends ItemView {
 
     if (!result.filtered) {
       if (!this.timelineReady && !this.timelinePageInFlight) this.page();
-      return;
+      return true;
     }
 
     void this.run(async () => {
@@ -718,6 +937,15 @@ export class TimelineView extends ItemView {
         if (this.feed.session === activeToken) this.filterLoading = false;
       }
     }, token);
+    return true;
+  }
+
+  private handleTagClick(value: string) {
+    if (this.section === 'review') {
+      this.leaveReviewToSearch(value, false);
+      return;
+    }
+    this.toggleTag(value);
   }
 
   private toggleTag(value: string) {
@@ -727,6 +955,31 @@ export class TimelineView extends ItemView {
     this.updateSearchClear();
     this.searchInput.focus();
     this.applyFilter(this.scopeName, next);
+  }
+
+  private showFollowUps(targetId: string) {
+    if (!this.live) return;
+    if (this.followUpsModal) this.followUpsModal.close();
+    const ids = [...this.visibleRows().keys()].sort().reverse();
+    const index = ids.indexOf(targetId);
+    const neighbors = [ids[index + 1], ids[index - 1]];
+    const modal = new FollowUpsModal(
+      this.store,
+      this.recordIndex,
+      this.lang,
+      targetId,
+      ({ openedFile, closedWithView }) => {
+        if (this.followUpsModal === modal) this.followUpsModal = undefined;
+        if (!this.live || openedFile || closedWithView) return;
+        if (this.list.focusFollowUps(targetId)) return;
+        if (this.list.focusQuote(targetId)) return;
+        if (this.list.focus(targetId)) return;
+        if (neighbors.some(nid => nid && this.list.focus(nid))) return;
+        this.activeNavButton().focus({ preventScroll: true });
+      },
+    );
+    this.followUpsModal = modal;
+    modal.open();
   }
 
   focusComposer() {
@@ -816,7 +1069,7 @@ export class TimelineView extends ItemView {
   private confirmDelete(post: Post) {
     const target = this.store.file(post.id);
     if (!target) { new Notice(this.lang.t.gone); return; }
-    const ids = [...this.feed.rows.keys()].sort().reverse();
+    const ids = [...this.visibleRows().keys()].sort().reverse();
     const index = ids.indexOf(post.id);
     const neighbors = [ids[index + 1], ids[index - 1]];
     this.modal = new DeleteModal(
@@ -827,7 +1080,11 @@ export class TimelineView extends ItemView {
       deleted => {
         this.modal = undefined;
         if (!this.live) return;
-        if (deleted) this.change(postPath(post.id), post.id, true);
+        if (deleted) {
+          this.change(postPath(post.id), post.id, true);
+          if (!this.deps.centralEvents) this.recordIndex.notifyChange([post.id]);
+          this.reviewSession.handleDeleted(post.id);
+        }
         void this.serial.then(() => {
           if (!this.live) return;
           const candidates = deleted ? neighbors : [post.id, ...neighbors];
@@ -855,7 +1112,9 @@ export class TimelineView extends ItemView {
     this.composer?.destroy();
     this.searchSuggest?.destroy();
     this.list?.clear();
+    this.reviewSession.destroy();
     this.modal?.closeWithView();
+    this.followUpsModal?.closeWithView();
     if (this.ownsRecordIndex) this.recordIndex.stop();
     if (this.ownsSession) this.session.dispose();
     if (this.ownsLikes) { /* no-op */ }

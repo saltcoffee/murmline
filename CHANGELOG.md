@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+### English
+
+- Add the **Review** section next to **All** and **Likes** with three ways to revisit past thoughts across your vault: **On this day**, **Calendar**, and **Random**.
+- **On this day** groups thoughts written on today’s local calendar date in past years (with real leap-day matching, relative year headings, and 50-item pagination).
+- **Calendar** shows a Monday-first monthly calendar with dot indicators for days that have thoughts, keyboard navigation, a Today shortcut, and a per-day timeline beneath the grid.
+- **Random** surfaces one thought uniformly at random from all thoughts written before today, with an **Another thought** action that never repeats back-to-back when at least two exist.
+- Turn the direct quote count next to the quote arrow into a dedicated button that opens the read-only **Follow-ups** modal listing all thoughts that directly quote the original record in chronological order, with pagination, live sync updates, and safe source-file opening.
+
+### 简体中文
+
+- 在「全部 / 喜欢」旁新增「回顾」入口，提供 **历史上的今天**、**日历** 与 **随机漫游** 三种面向全库有效记录的回顾方式，切换时自动保留草稿、引用目标及上次浏览位置。
+- **历史上的今天**按本地时区归日展示往年同一天的全部记录（严格匹配真实闰日、显示距今年数并支持 50 条分页）。
+- **日历**提供周一为首列的月历视图、有记录日期的小点标记、完整键盘导航、「今天」快捷返回以及选中日的独立时间线。
+- **随机漫游**从今天以前的全部往日记录中等概率抽取一条展示，支持随时「换一条」（至少两条时不连续重复）。
+- 将引用箭头旁的直接引用次数升级为独立按钮，点击可打开只读 **后续记录** 弹窗，按时间正序查看直接引用原记录的所有后续想法，支持分页、实时同步更新与校验后在新标签页打开源文件。
+
 ## 1.1.0
 
 ### English
